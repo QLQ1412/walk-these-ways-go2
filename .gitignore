@@ -16,6 +16,12 @@ __pycache__/
 # 忽略不可参考的训练数据
 /runs/gait-conditioned-agility/2024*/
 /runs/gait-conditioned-agility/pretrain-go2/
+/runs/isaaclab/
+/runs/isaaclab_archive/
+
+# Isaac Sim 资源网格的本地缓存
+/resources/isaaclab_grid/default_environment.usd
+/resources/isaaclab_grid/Materials/
 
 go2_gym_deploy/build/
 go2_gym_deploy/unitree_sdk2_bin/library/unitree_sdk2/build/

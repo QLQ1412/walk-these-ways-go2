@@ -1,5 +1,9 @@
 # Sim-to-Real project on Unitree Go2
 
+Isaac Lab 3.0 的 Go2 移植见 [运行说明](isaaclab_port/README.md) 和 [中文实现说明](ISAACLAB_IMPLEMENTATION.md)。
+
+训练输出和历史实验分别保存在本机的 `runs/isaaclab/` 与 `runs/isaaclab_archive/`。实现说明中的检查点、评测和 Demo 路径对应这些本地实验。网格录像可以使用 Isaac Lab 默认网格资源，也可以使用[本地资源缓存](resources/isaaclab_grid/README.md)。
+
 ## Overview 
 
 This repository is forked from [walk-these-ways](https://github.com/Improbable-AI/walk-these-ways), which is a Go1 Sim-to-Real Locomotion Starter Kit. It seems that [walk-these-ways](https://github.com/Improbable-AI/walk-these-ways) can be untilized on Unitree [A1](https://github.com/fan-ziqi/dog_rl_deploy) with simple modifications, since those robots are base on [unitree-legged-sdk](https://github.com/unitreerobotics/unitree_legged_sdk). 
