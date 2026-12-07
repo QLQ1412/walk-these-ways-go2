@@ -1,256 +1,88 @@
-# Sim-to-Real project on Unitree Go2
+# Unitree Go2 自适应步态控制
 
-Isaac Lab 3.0 的 Go2 移植见 [运行说明](isaaclab_port/README.md) 和 [中文实现说明](ISAACLAB_IMPLEMENTATION.md)。
+本项目基于 Walk These Ways（WTW）的 Go2 移植，在 Isaac Lab 3.0 中训练和评估四足运动控制。底层学习如何执行指定步态，TFGait 负责平滑切换，高层根据速度指令和机器人状态选择步态。项目目标是让 Go2 能稳定起步和停车，在低速优先使用 Trot、高速在有实际收益时使用 Run，并在地形或扰动改变时选择合适的恢复步态。 [原始 WTW](https://github.com/Improbable-AI/walk-these-ways) · [上游 Go2 移植](https://github.com/Teddy-Liao/walk-these-ways-go2)
 
-训练输出和历史实验分别保存在本机的 `runs/isaaclab/` 与 `runs/isaaclab_archive/`。实现说明中的检查点、评测和 Demo 路径对应这些本地实验。网格录像可以使用 Isaac Lab 默认网格资源，也可以使用[本地资源缓存](resources/isaaclab_grid/README.md)。
+## 控制架构
 
-## Overview 
-
-This repository is forked from [walk-these-ways](https://github.com/Improbable-AI/walk-these-ways), which is a Go1 Sim-to-Real Locomotion Starter Kit. It seems that [walk-these-ways](https://github.com/Improbable-AI/walk-these-ways) can be untilized on Unitree [A1](https://github.com/fan-ziqi/dog_rl_deploy) with simple modifications, since those robots are base on [unitree-legged-sdk](https://github.com/unitreerobotics/unitree_legged_sdk). 
-
-However, the brand-new architecture [unitree-sdk2 ](https://github.com/unitreerobotics/unitree_sdk2)is not based on UDP anymore, so this project aims to train and deploy walk-these-ways on Unitree Go2 by modifying SDK interfaces.
-
-## Requirements 
-* miniconda
-* pytorch 1.10 with cuda-11.3
-* Isaac Gym
-* Nvidia GPU with at least 8GB of VRAM
-
----
-## Train and Play
-Clone this repository and install:
-
-``` bash
-git clone https://github.com/Teddy-Liao/walk-these-ways-go2.git
-cd walk-these-ways-go2
-pip install -e .
+```mermaid
+flowchart LR
+    A["速度指令与机器人状态"] --> B["高层步态选择"]
+    B -->|运动步态| C["TFGait 调度"]
+    C -->|周期、支撑比例、四腿相位| D["重新训练的 WTW 底层"]
+    B -->|Stand| E["规则 PD 站立"]
+    D --> F["Go2 关节控制"]
+    E --> F
 ```
 
-Start training: 
-```bash
-python scripts/train.py
-```
+- **底层策略**以 50 Hz 运行。WTW 的标准输入为每帧 70 维、共 30 帧的历史观测，包含机身重力方向、关节状态、历史动作、速度及步态指令和步态时钟。策略输出 12 个关节目标偏移，由仿真电机网络执行。当前从零训练的七种运动步态是 Trot、Run、Bound、Pronk、Limp、Hop 和 Pace。 [底层策略](isaaclab_port/wtw_actor.py) · [Go2 环境](isaaclab_port/go2_env.py)
+- **TFGait 调度器**根据机身速度和腿长计算弗劳德数，用它调整过渡时长，再混合周期、支撑比例和相位。切换沿用已有步态时钟和底层观测历史。工程使用 TFGait 的过渡调度部分，目标步态由高层决定。 [TFGait 论文](https://ieeexplore.ieee.org/document/10766928/) · [调度实现](isaaclab_port/gait_transition.py)
+- **高层步态选择**支持冻结底层后训练独立的 PPO 策略，也支持 66 维观测和规则 PD Stand。当前已有的高层入口支持 Trot/Run 对照和六种运动步态加 Stand 的配置。Pace 已纳入七步态底层，接入高层属于后续工作。 [高层实现](isaaclab_port/gait_adaptation.py) · [高层配置与回放](isaaclab_port/GAIT_ADAPTATION.md)
 
-`go2_gym` and `go2_gym_learn` folders are the main folders for training process.
+## 之前的训练思路与结果
 
-Play the model:
-```bash
-cd scripts
-python play.py
-```
-![Alt text](media/go2_training.jpg)
+| 阶段 | 做法 | 对下一步的影响 |
+|---|---|---|
+| 底层移植与起步修正 | 将上游 WTW 权重和电机网络接入 Isaac Lab，先在平地独立检查固定步态，再逐步加入变速和热切换。对照固定时长、BGS 和 TFGait，并检查起步下沉和触地误差。 | 起步、稳态和热切换需要分别验收。1200 轮底层作为早期对照保留。 [平地底层记录](isaaclab_port/FLAT_STAGE1.md) |
+| 早期高层实验 | 冻结底层训练步态选择，尝试 66 维输入、论文形式的奖励、提高前向速度跟踪权重、增加高速样本以及规则 PD Stand。用同一条速度指令分别强制 Trot 和 Run，检查实际运动和奖励。 | 高层的选择取决于当时底层的闭环表现。固定 Run 能跑好时，从 Trot 切入 Run 仍可能出现更大的跟踪误差，单看稳态结果不足以判断高层会怎样选。 [高层实验说明](isaaclab_port/GAIT_ADAPTATION.md) |
+| 强化低速 Trot 和高速 Run | 从上游 WTW 权重微调，训练时在 1.5 m/s 两侧分别采样 Trot 和 Run，并练习双向过渡。逐个评估 200、400、600 轮，又从 400 轮续训至 2000 轮。 | 400 轮在一组固定步态测试中将 2.0 m/s Run 的前向 RMSE 降到 0.059 m/s。继续训练后，在跨过 1.5 m/s 再切入 Run 的同条件回放中，2.0 m/s 指令下的实际均速从约 2.01 降到 1.80 m/s。训练分界并未形成稳定的奖励分界，检查点应按独立回放挑选。 |
+| 七步态底层从零重训 | 用随机初始化的 WTW 网络训练七种固定步态，按步态分别扩展速度课程，并使用足端力、足端速度接触奖励和适配网络监督。每回合只选一种步态，回合内可以重采样速度。 | 当前正式底层实验采用 4096 个并行环境、每环境每轮 21 步，目标 30,000 轮，每 3000 轮保存。固定步态结果将用于筛选下一阶段底层。 [WTW 论文附录](https://arxiv.org/pdf/2212.03238#page=14) |
 
-Go2 pretrained model is provided in [./runs](runs/gait-conditioned-agility/pretrain-go2), you can choose whether to use provide pretrained model by modifying the label line `label = "gait-conditioned-agility/pretrain-go2/train"` to your own trained model.
+实验日志、检查点和逐步回放保存在本机 `runs/isaaclab/`，其中 `training_config.json` 记录有效配置，`run.log` 记录训练过程。上述历史数字为对应协议下的仿真结果。
 
-### Known Issues
-* `flip_visual_attachments` in [go2_config](go2_gym/envs/go2/go2_config.py) should be set to `True`, otherwise errors would occur when visualizing.
-* To change configuration parameters of env or the robot, you should modify parameters in [go2_config](go2_gym/envs/go2/go2_config.py), not in [legged_robot_config](go2_gym/envs/base/legged_robot_config.py)
+## 下一阶段训练方案
 
+### 1. 先验证重新训练的底层
 
----
-## Deploy on PC
-Trained policy is only supported to be deployed through your PC or laptop now, because I am not familiar with Jetson Orin, and hope I can fix it and deploy on Jetson Orin.
+按固定步态评测七种运动方式，分别记录速度误差、跌倒、触地和姿态。Trot 和 Run 需要在相同的速度指令下对照，包含低速、目标高速、冷启动和加速后的稳态。根据这些指标选择底层检查点，再将其冻结接入 TFGait。对同一速度变化测试不同切入时刻，同时检查切换后第一秒和后续稳态。如果问题集中在切换段，再针对这些条件短训，并复测固定步态以确认原有能力。
 
-### Requirements
-#### Install LCM
-Since [walk-these-ways](https://github.com/Improbable-AI/walk-these-ways) implement an interface based on Lightweight Communications and Marshalling ([LCM](https://github.com/lcm-proj/lcm)) to pass sensor data, motor commands, and joystick state between their code and the low-level control SDK provided by Unitree, LCM should be installed firstly in your PC or laptlop.
+### 2. 用 TFGait 执行切换，训练高层决策
 
-Clone LCM repository to any location (where you usually place installed softwares), then install LCM:
-```bash
-git clone https://github.com/lcm-proj/lcm.git
-mkdir build
-cd build
-cmake ..
-make
-sudo make install
-```
+高层先在平地验证 Stand、Trot 和 Run 的选择，再视底层验收结果加入恢复步态和混合地形。前向指令计划覆盖 **0–2 m/s**，分别采样精确零速、低速、高速、连续加减速、转向和停车，混合地形阶段增加扰动和地形变化。高层的训练场景、采样比例、决策频率、训练预算和奖励权重由本项目根据 Go2 的回放结果设定。低速和高速的期望步态用于评估效果，训练时由状态和奖励引导选择。
 
-#### Unitree_SDK2
-unitree_sdk2 has been inclued in `go2_gym_deploy/unitree_sdk2_bin/library/unitree_sdk2`,  you can also clone from [Unitree Robotics](https://github.com/unitreerobotics/unitree_sdk2) to make sure the sdk is updated version.
+### 3. 参考 Learning to Adapt，按 Go2 表现设计奖励
+
+参考论文的速度跟踪、能效、力矩饱和、足端接触误差、步态周期外功及切换代价等指标。第一轮高层奖励以**速度跟踪、能耗和机身稳定性**为主，加入跌倒与实际切换成本。先用固定系数对各速度档计算同一套奖励，通过同状态的 Stand/Trot/Run 回放检查各项贡献，再决定是否加入接触、力矩饱和或外功项。现有 `fixed-power-v8` 可以作为初始对照，后续按实际效果校准。 [Learning to Adapt 论文](https://www.nature.com/articles/s42256-025-01065-z) · [现有奖励实现](isaaclab_port/gait_adaptation.py)
+
+验收重点是零速时能稳定站住，低速 Trot 能准确跟踪，高速 Run 的跟踪或稳定性确有优势，起停和切换时少跌倒、少抖动。在未参与调参的速度序列、地形和初始状态上，将高层与固定 Trot、固定 Run 和简单速度规则比较。评测同时记录**请求步态、实际执行步态、各速度档误差、功耗、切换次数和跌倒次数**，并录制含变速、停车和再次起步的 Demo。
+
+## 在 Isaac Lab 运行
+
+在仓库根目录使用已安装 Isaac Lab 3.0、RSL-RL 和 CUDA PyTorch 的 `isaaclab` 环境。先用上游权重进行平地回放。 [环境与运行说明](isaaclab_port/README.md)
 
 ```bash
-cd go2_gym_deploy/unitree_sdk2_bin/library/unitree_sdk2
-```
-Delete build file
-```bash
-rm -r build
-```
-Install and build:
-```bash
-sudo ./install.sh
-mkdir build
-cd build
-cmake ..
-make
+conda activate isaaclab
+export OMNI_KIT_ACCEPT_EULA=YES
+
+python -B isaaclab_port/run.py --mode play --device cuda:0 --viz none \
+  --terrain flat --collision-only --gait trotting --vx 0.8 --steps 350
 ```
 
-### Build lcm_position_go2
-`go2_gym_deploy/unitree_sdk2_bin/lcm_position_go2.cpp` is the core file of this project, which is similar to `lcm_position.cpp` in [walk-these-ways](https://github.com/Improbable-AI/walk-these-ways), but replace unitree_legged_sdk with unitree_sdk2.
-
-Build lcm_position_go2 and generate runfile `lcm_position_go2`
-```bash
-cd go2_gym_deploy
-rm -r build
-mkdir build
-cd build
-cmake ..
-make -j
-```
-
-All LCM messages files in `go2_gym_deploy/lcm_types` are set as the same format shown in [walk-these-ways](https://github.com/Improbable-AI/walk-these-ways) to ensure successful connection with python files. LCM message files are provided in this project, and you can also generate customized LCM message files through the following instructions: 
-
-`xxx_lcmt.hpp` files are generated by:
-```bash
-lcm-gen -x xxx.lcm
-```
-
-### Verify connection
-Connect your PC/Laptop with Go2 robot with ethernet cable and check connection by:
-```bash
-ping 192.168.123.161
-```
-
-Check the network interface address, and copy the network interface address.
-```bash
-ifconfig
-```
-If error occurs, please check [Unitree Support](https://support.unitree.com/home/zh/developer/Quick_start) for details.
-
-### Test communication between LCM and unitree_sdk2
-You can verify LCM send by opening a new terminal:
-```bash
-cd go2_gym_deploy/build
-sudo ./lcm_receive
-```
-
-If LCM and unitree_sdk2 are correctly connected with each other, messages will be shown in the terminal:
-
-![Alt text](media/lcm_receive.png)
-
-### Start LCM
-Before starting LCM, ensure that lcm_receive has been properly shut down. 
-**It's important not to run lcm_receive and lcm_position_go2 simultaneously.**
+下面记录了七步态实验工作区的从零训练命令，执行需要带有 `wtw-fixed` 和 `--wtw-paper-config` 的训练入口。复现实验时将输出目录指向新的位置。
 
 ```bash
-cd go2_gym_deploy/build
-sudo ./lcm_position_go2 eth0
-```
-Replace `eth0` with your own network interface address. According to the messages shown in terminal, press `Enter` for several times and the communication between LCM and unitree_sdk2 will set up.
-
-This command will automatically shut down Unitree sport_mode Service and set the robot to LOW-LEVEL. Please make sure This will Go2 is hung up or lie on the ground.
-
-
-### Load and run policy
-Open a new terminate and run:
-```bash
-cd go2_gym_deploy/scripts
-python deploy_policy.py
-```
-According to the hints shown in terminal, Press button [R2] to start the controller. You can check RC mapping in the following subsection.
-
-
-### Joystick Mapping
-
-![Joystick Mapping](media/rc_map.png)
-
-
-To view the details of joystick mapping or even modify default mapping logic, please refer to the `get_command` function within the [cheetah_state_estimator.py](go2_gym_deploy/utils/cheetah_state_estimator.py) file. In this project, the default gait is set to trot.
-
-
-**Caution**:
-* Press [L2+B] to switch to damping mode if any unexpected situation occurs!!!
-* This is research code; use at your own risk; we do not take responsibility for any damage.
-
-Test Video on Unitree Go2: 
-- Test in my bedroom: https://www.bilibili.com/video/BV1tQ4y1c7ZG/?spm_id_from=333.999.0.0&vd_source=07873ebe2a113dac57775e264a210929
-- Test by other contributors: https://www.bilibili.com/video/BV1Ut421H7Fr/?spm_id_from=333.1007.top_right_bar_window_history.content.click&vd_source=07873ebe2a113dac57775e264a210929
-
-
----
-## Deploy on Nvidia Jetson Orin
-
-The Unitree Go2 robot is equipped with an onboard Nvidia Jetson Orin Nano/NX, which operates on an ARM-based architecture. Default information of this onboard computer is shown below, and you can connnect to Jetson by SSH, VScode(remote development) or plugging a HDMI cable.
-
-```
-IP:192.168.123.18
-user name：unitree
-password：123
+python -B isaaclab_port/run.py --mode train --training-stage wtw-fixed \
+  --train-gaits wtw-seven --wtw-paper-config --lowlevel-init random \
+  --device cuda:0 --viz none --terrain flat --collision-only \
+  --domain-randomization train --lowlevel-hz 50 --actuator network \
+  --gait trotting --spawn-height 0.34 --num-envs 4096 \
+  --lowlevel-rollout-steps 21 --iterations 30000 --lowlevel-save-interval 3000 \
+  --output runs/isaaclab/go2_wtw_seven_new
 ```
 
-### Requirements for Jetson
-- cuda
-- pytorch
-- miniconda (Omitted here; please install it by yourself)
-- cudnn (Omitted here; please install it by yourself)
+对训练产生的检查点，可用 `--mode play --checkpoint 路径 --gait-suite` 逐个回放固定步态。高层通过 `--lowlevel-checkpoint` 指定已验收的底层，通过 `--transition-method tfgait` 使用同一调度器训练和回放。 [高层运行命令](isaaclab_port/GAIT_ADAPTATION.md) · [实现细节](ISAACLAB_IMPLEMENTATION.md) · [Demo 网格地板](resources/isaaclab_grid/README.md)
 
+## 仓库目录
 
-Two different ways are provided to set up correct environments in Jetson: through Internet or through Docker.
+| 路径 | 内容 |
+|---|---|
+| [isaaclab_port](isaaclab_port/) | Isaac Lab 环境、底层与高层 PPO、步态调度、评测和录制 |
+| [go2_gym](go2_gym/) · [go2_gym_learn](go2_gym_learn/) | 上游 Isaac Gym 环境和原始 PPO/CSE 训练实现 |
+| [go2_gym_deploy](go2_gym_deploy/) | 上游 Go2 真机接口，使用 Unitree SDK2 和 LCM |
+| [resources](resources/) | Go2 URDF、电机网络和仿真资源 |
+| [上游 Go2 权重](runs/gait-conditioned-agility/pretrain-go2/) | 上游发布的动作网络和适配网络 |
 
-### Through Internet
-Connecting a Nvidia Jetson device to the internet can be done in two primary ways:
+本项目当前报告的训练结果来自 Isaac Lab 仿真。上游 Isaac Gym 的训练、PC 和 Jetson 部署步骤见原仓库文档。 [上游 Go2 训练与部署](https://github.com/Teddy-Liao/walk-these-ways-go2#readme)
 
-1. **Wired Connection**: Directly plug an Ethernet cable with internet access into the Jetson's Ethernet port. This method provides a stable and fast internet connection, suitable for tasks that require high bandwidth or low latency.
+## 致谢与许可
 
-2. **Wireless Connection via USB Wi-Fi Adapter**: Purchase a USB Wi-Fi adapter compatible with the Jetson device. This method adds wireless connectivity, offering the flexibility to connect to the internet without the need for physical cables. However, it's important to ensure the USB Wi-Fi adapter is supported by the Jetson's operating system and drivers.
-
-
-
-#### Check Jetpack Version
-Jetpack toolbox has been preinstalled on Jetson, you should check the jetpack vertsion firstly.
-```bash
-sudo -H pip install jetson-stats  #Install jetson-stats toolkit
-sudo jtop
-```
-According to the detail information printed in the terminal window, the Jetpack version of my Unitree Go2 is `Jetpack 5.1.1 [L4T 35.3.1]`
-
-![](media/sudo_jtop.png)
-
-You can also check libraries that have been preinstalled: 
-```bash
-sudo jetson_release
-```
-#### Install cuda for jetson
-Check if there is a preinstalled version of cuda. 
-```bash
-nvcc -V # check preinstalled cuda version
-```
-
-If the preinstalled version if too high, you should uninstall it because, for instance, there is no Pytorch version that is compatible with cuda-12.2.
-
-```bash
-sudo apt-get remove cuda
-sudo apt autoremove 
-sudo apt-get remove cuda*
-sudo dpkg -l |grep cuda # check if any residual cuda file exists
-sudo dpkg -P Residual filename
-```
-
-Personally, I recommend to install cuda-11.8. Click the link, [CUDA Toolkit 11.8 Downloads](https://developer.nvidia.com/cuda-11-8-0-download-archive?target_os=Linux&target_arch=aarch64-jetson&Compilation=Native&Distribution=Ubuntu&target_version=20.04&target_type=deb_local) , to check installation commands.
-
-#### Install Pytorch for Jetson
-
-Please [download](https://forums.developer.nvidia.com/t/pytorch-for-jetson/72048) pre-built PyTorch pip wheel installers for Jetson Nano, which is different from the way we install Pytorch on PC. Note that correct pytorch version should be chosen to make it compatible with specific version of cuda and Jetpack. 
-
-#### Run codes without cable
-As long as the environment and requirements on the Jetson are properly configured, you can follow the same deployment guidelines as you would on a PC. This liberates the robot! Now, you can test the code cable-free, offering more freedom to the robot's movements and applications.
-
-### Through Docker
-
-To be continue ...
-
---- 
-
-🌟🌟🌟  **Please star this repository if it does help you! Many Thanks!** 🌟🌟🌟 
-
-
----
-## Acknowledgements
-* Many thanks to [Leolar](https://github.com/NihaoyaLeolar), who provide Nvidia 3060ti and supporting.
-* Many thanks to [Jony](https://github.com/jonyzhang2023) and Peter for their support and encourage me to learn basic kownledge about RL.
-* Many thanks to [Simonforyou](https://github.com/Simonforyou), who provide Go2 pretrained model.
-
----
-## TO DO
-- [x] Do not inherit config and env from go1_gym, build customized config and env files for Go2
-- [x] Deploy on Jeston Orin Nano
-- [ ] Deploy through Docker
+感谢 WTW 作者 Gabriel B. Margolis 和 Pulkit Agrawal，以及 Teddy-Liao 和 Go2 移植的贡献者 Leolar、Jony、Peter 和 Simonforyou。项目许可见 [LICENSE](LICENSE) 与 [第三方许可](LICENSES/)。
