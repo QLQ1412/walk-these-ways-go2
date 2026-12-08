@@ -118,3 +118,12 @@ python isaaclab_port/run.py --mode play --checkpoint <实验目录>/best.pt \
 ```
 
 先前失败模型报告中的接触匹配率使用了旧净力/符号判定，应作废。其速度、机身姿态与视频所显示的异常仍然成立。
+## 500 Hz 域随机化底层
+
+`--lowlevel-hz 500 --lowlevel-init pretrained --actuator network --lag 30` 直接加载上游 WTW 的适应网络与动作网络，PPO 从第 0 轮开始。物理步长为 1 ms，策略每 2 ms 更新一次关节目标，电机网络每 5 ms 更新一次力矩及自身历史。目标延迟为 30 ms，保留原电机网络的采样周期和目标延迟。策略历史帧按 20 ms 间隔保存，每轮 PPO 采集 240 次决策，仿真时长为 0.48 s。
+
+上一版采用 `--training-stage flat-transition --train-switches --train-gaits six --transition-method tfgait --lowlevel-vx-max 2.2 --domain-randomization train --num-envs 256 --iterations 10000 --lowlevel-save-interval 2000`。前向指令覆盖 0.5–2.2 m/s，Trot 步频为 2.5 Hz，Run 为 3.33 Hz。域随机化覆盖基座质量、足端摩擦、力矩比例、初始关节状态与观测噪声。
+
+0–2 m/s 版本使用 `--lowlevel-vx-min 0 --lowlevel-vx-max 2 --training-stage flat-stand`。重置和换速时均匀抽取前向移动目标，另用站立课程提供精确零速、停车和再起步。`--lowlevel-rollout-steps 120 --num-envs 512` 每轮采集 61,440 个样本，每个环境的连续片段为 0.24 s。同一轮内的并行环境数量增加，策略、电机和物理时钟维持原频率。 [本次训练命令](../runs/isaaclab/go2_lowlevel_wtw_10000_500hz_vx0_2_dr/command.json)
+
+用 `--mode play --lowlevel-hz 500 --actuator network --checkpoint` 回放低层权重。接入高层时使用 `--lowlevel-hz 500 --actuator network --selector-hz 100 --lowlevel-checkpoint`，每次高层选择对应五次底层更新。训练参数记录在 [command.json](../runs/isaaclab/go2_lowlevel_wtw_10000_500hz_dr/command.json)。

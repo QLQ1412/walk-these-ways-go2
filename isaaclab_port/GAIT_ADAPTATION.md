@@ -59,6 +59,43 @@ python isaaclab_port/run.py --mode adapt-play --adapt-terrain rough \
 
 论文模式按公式 (7)、(10)–(15) 计算速度跟踪、运输成本、各关节平均力矩饱和率、足端接触误差和每个步态周期的外部功。外部功以仿真机身的平移、转动及重力势能计算，窗口长度按当前步频取最接近的低层步数。零指令（前向、横向、转向均为零）和 Stand 选择失配时，效用项扣 10。当高层请求的步态发生变化时，按四项指标之和计算切换惩罚。效用项权重为 0.4，每次高层决策对 50 Hz 奖励取平均。[论文公式](https://arxiv.org/html/2412.09440v3)
 
+### 使用 66 维观测训练 Go2 高层
+
+训练和回放时均使用 `--selector-profile paper66 --enable-stand --gait trotting --transition-method tfgait`。该配置按论文顺序构造 66 维观测，使用 Go2 底层复训的六种步态档案，其中 Trot 为 2.5 Hz，Run 为 3.33 Hz。高层同时可选择规则 PD 站立。PPO 根据本次训练的数据更新观测归一化统计。
+
+`adapt-train --iterations 1000 --selector-save-interval 200` 在完成第 200、400、600、800、1000 轮时保存 `model_<轮次>.pt`，结束时同时保存 `latest.pt`。续训和回放均指定相同的 `--lowlevel-checkpoint` 与 `--selector-profile`，再用 `--selector-checkpoint` 加载高层权重。续训时 `--iterations` 表示追加轮数。
+
+`v3` 训练和回放使用 `--selector-reward paper-v3`。前向、横向、偏航角速度误差分别按 0.25 m/s、0.20 m/s、0.50 rad/s 归一化，三项奖励权重依次为 0.55、0.10、0.05。运输成本除以 5 后计分，权重为 0.25。行走指令在 0.5–0.75、0.75–1.2、1.2–2.0 m/s 三档等概率采样，停车和原地转向分别占 20% 和 10%。项目运行配置记录这些参数。
+
+`v4` 训练和回放在 `v3` 的参数上添加 `--selector-forward-weight 0.90`，提高前向速度跟踪权重。
+
+`v5` 恢复 `--selector-forward-weight 0.55`，以冻结的 1200 轮底层从头训练高层。`--selector-diagnostics` 在训练中记录 1.8 m/s 及以上的指令样本。用 `Fast/trot_requests`、`Fast/run_requests` 和 `Fast/run_executed` 分别除以 `Fast/exposure`，即可得到高速条件下的请求或执行比例。用 `Fast/run_entry_blocked` 除以 `Fast/run_entry_requests`，即可得到 Run 切入请求被调度器拦住的比例。
+
+回放时可在同一参数下加 `--selector-diagnostics --vx-schedule 0 0.6 1.2 1.6 2.0 --speed-segment-seconds 3.2 --steps 80 --eval-vx-ceiling 2.0 --output <结果.json>`。在最后一段分别运行自动选择、固定 Trot、固定 Run，记录分支起始观测差异、策略概率、实际前向速度和逐项奖励。
+
+`v6` 继续使用 1200 轮底层，设置 `--selector-forward-weight 0.70 --selector-high-speed-curriculum`。含 Stand 的训练中，0.5–0.8、0.8–1.5、1.5–1.8、1.8–2.2 m/s 四档各占全部指令采样的 20%、15%、15%、20%，停车和原地转向分别占 20% 和 10%。`--selector-diagnostics` 同时记录四种恢复步态的请求、获准切入和执行比例。
+
+`v7` 使用 `--selector-hz 100 --terrain-profile paper-fractal --transition-method bgs`，冻结的 1200 轮 WTW 底层每 20 ms 推理一次，物理每 5 ms 更新一次。训练场景按论文公开参数重建四级分形地形，最大起伏依次为 0、0.06、0.13 和 0.20 m。前向指令均匀采样 0–1.5 m/s，偏航指令均匀采样 −1–1 rad/s，线性加速时长为 0–0.5 s。Go2 训练另外保留 20% 的精确零指令给 Stand，每 4 s 采样一次新目标。训练采用 v6 奖励权重、240 个并行环境和 400 步采样批次。回放 v7 时也指定 `--selector-hz 100`。五段各 3.2 s 的回放用 `--steps 1600`。 [论文训练方法与补充参数](https://arxiv.org/html/2412.09440v3)
+
+`--selector-reward paper-v4` 使用固定 Trot 和 Run 的 Go2 实测对照重新设定奖励。前向指令低于 1.0 m/s 时，运输成本和前向跟踪权重分别为 1.15 和 0.85。在 1.0–1.8 m/s 之间平滑过渡到 0.15 和 1.25，同时渐增欠速扣分。外功权重为 0.12，保留站立和切换项，并对跌倒扣分。各项依据控制指令和实际运动计算。训练指令覆盖 0.5–2.2 m/s，在分形地形中保留速度爬升与零速样本。上限以外的速度用于评测。 [奖励对照数据](../runs/isaaclab/v7/reward_calibration/reward_comparison.csv)
+
+`--selector-reward fixed-metrics` 为全速度段使用相同的奖励系数。前向、横向、偏航跟踪权重分别为 0.85、0.10、0.05，CoT 权重为 0.60，力矩饱和、触地一致性和步态周期外功的权重分别为 0.55、0.65、0.10。前向欠速和超速均按 `−3 × |实际速度 − 指令速度|` 扣分，跌倒时另扣 8 分。沿用站立和切换惩罚，各步态共用同一套公式。选择此奖励时，速度采样仍由场景配置和独立的课程选项决定。
+
+### 回放原作者的高层权重
+
+`--selector-baseline learning-to-adapt` 加载原作者的 `policies/pi_gs`，使用 66 维观测、原均值与方差以及八个步态类别。Go2 状态来自 Isaac Lab，足端参考高度由 Go2 步态时钟和离地高度重建，关节动作由配套 WTW 底层生成。步态参考读取发布版本的周期、相位和支撑占比，包括 Amble。[原作者权重](https://github.com/ihcr/learning_to_adapt/tree/main/policies/pi_gs)
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python isaaclab_port/run.py --mode adapt-play \
+  --selector-baseline learning-to-adapt --lta-policy-dir ../learning_to_adapt/policies/pi_gs \
+  --lowlevel-checkpoint <WTW底层检查点> --enable-stand --gait trotting \
+  --transition-method bgs --terrain flat --device cuda:0 --viz none --collision-only \
+  --vx-schedule 0 0.6 1.1 1.6 2.0 0 --eval-vx-ceiling 2.0 \
+  --speed-segment-seconds 3.2 --steps 960
+```
+
+此模式默认按原作者的离散分布采样，每个 Go2 控制步决策一次，即 50 Hz。可用 `--lta-selection argmax --gait-hold-steps 10` 回放 5 Hz 的确定性对照。同一时序下的 5 Hz 回放对应 `--steps 96`。CSV 分别记录请求与实际步态。
+
 ## 实现
 
 - 高层接收 **45 维观测**，包括真实航向误差、机身速度和投影重力、速度命令及其变化量、机身高度、足端接触、归一化关节力矩、当前相位、当前步态和四个指标。策略通过 Categorical 分布训练，回放取概率最高的步态。

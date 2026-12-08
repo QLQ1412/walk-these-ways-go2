@@ -2,19 +2,29 @@
 
 这个工程将上游 Go2 的步态条件策略接入 Isaac Lab 3.0 PhysX。回放入口直接加载上游发布的策略和电机网络。训练入口使用相同的仿真环境、历史观测和执行器接口，通过 RSL-RL 训练一个新的 PPO 基线。本文对应上游提交 `d003207` 和工作区中的 Isaac Lab 移植。
 
+## Learning to Adapt 底层观测
+
+训练时用 `--lowlevel-observation paper69` 选择单帧 69 维输入。字段依次为机身竖直方向、关节位置、机身角速度、关节速度、机身线速度、速度指令、关节力矩、实测接触、机身高度、期望接触、足端参考 Z、X、Y。四足顺序为 FL、FR、RL、RR。X 和 Y 使用世界坐标轴下相对机身的位置，Z 使用相对地形块的高度。Go2 由现有步态时钟提供接触相位，根据自身髋部几何生成足端参考。 [论文](https://www.nature.com/articles/s42256-025-01065-z)
+
+`paper69` 使用带归一化的单帧 MLP，训练从随机权重或同类型检查点开始。回放及高层接入时根据底层检查点自动恢复观测类型。当前 Isaac Lab 版从仿真读取机身速度和高度，实机使用需要接入状态估计器。Go2 的执行器和 TFGait 调度仍使用本工程实现。 [观测代码](isaaclab_port/paper_locomotion.py)
+
+`--lowlevel-observation wtw-paper69 --lowlevel-init pretrained` 使用上游 WTW 网络处理原有 2100 维历史，同时将单帧 69 维观测送入额外的关节动作分支。新分支的输出层初始化为零，从指定的历史观测得到的初始关节动作与上游 WTW 一致。之后 PPO 联合更新原网络和新分支。两类输入随检查点自动恢复。 [策略代码](isaaclab_port/wtw_actor.py)
+
+`--lowlevel-observation wtw73 --lowlevel-init pretrained` 在 WTW 每帧 70 维观测末尾追加机身坐标系下三轴线速度，30 帧组成 2190 维历史。适应网络和动作网络的第一层按帧复制原权重，新速度列从零初始化。当前仿真从 Isaac Lab 读取机身速度。 [策略代码](isaaclab_port/wtw_actor.py)
+
 最新底层训练采用上游 WTW 结构与权重初始化，在平地微调，并定期检查策略行走稳定性。已定位旧模型动作幅度失控、足端净接触力混入自碰撞与倒置漏判问题，详见 [故障定位与平地第一阶段训练](isaaclab_port/FLAT_STAGE1.md)。
 
-起步下沉与六个运动步态的切换测试见 [专项记录](runs/isaaclab_archive/go2_robust_20261203/README.md)。同条件对照确认上游 WTW 权重在本 Isaac Lab 移植中也会起步下沉。之后两套底层各完成 600 次联合训练。TFGait 与 BGS 在原条件下分别跌倒 4 次和 3 次，在保留条件下分别跌倒 1 次和 5 次，两套平地 Trot 起步均零跌倒。根据保留条件的结果，本次七动作高层仿真训练使用冻结的 TFGait 底层。[完整对照](runs/isaaclab/go2_transition_training_20261203/REPORT.md)
+起步下沉与六个运动步态的切换测试见 [专项记录](runs/isaaclab_archive/go2_robust_20261203/README.md)。同条件对照确认上游 WTW 权重在本 Isaac Lab 移植中也会起步下沉。之后两套底层各完成 600 次联合训练。TFGait 与 BGS 在原条件下分别跌倒 4 次和 3 次，在保留条件下分别跌倒 1 次和 5 次，两套平地 Trot 起步均零跌倒。根据保留条件的结果，本次七动作高层仿真训练使用冻结的 TFGait 底层。[完整对照](runs/isaaclab_archive/go2_transition_training_20261203/REPORT.md)
 
 新高层以 `--enable-stand` 开启第七个动作，保留现有 70 维底层观测和原六动作模型的回放入口。Stand 通过 Trot 减速，在 0.6 秒减速后用 0.6 秒将关节控制平滑交给站立 PD；退出时接回 Trot 并逐渐恢复速度。控制器将真实速度命令与底层减速命令分开，训练奖励仍按用户目标速度计算。高层训练包含约 20% 停车命令、10% 原地转向命令和 70% 行走命令。[平地预检](runs/isaaclab_archive/go2_stand_preflight_20261203/replay.summary.json)
 
-早期七动作高层使用冻结的 TFGait 底层与 PD 站立控制。第 400 轮检查点在平地和粗糙地形采用 0.5 → 0 → 0.8 → 1.2 m/s 的速度序列独立评估。评估结束后暂停该高层任务，转入底层学习 Stand 的实验。[第 400 轮评估](runs/isaaclab/go2_stand_selector_20261203/evaluation_0400/results.json) · [旧高层状态](runs/isaaclab/go2_stand_selector_20261203/status.json)
+早期七动作高层使用冻结的 TFGait 底层与 PD 站立控制。第 400 轮检查点在平地和粗糙地形采用 0.5 → 0 → 0.8 → 1.2 m/s 的速度序列独立评估。评估结束后暂停该高层任务，转入底层学习 Stand 的实验。[第 400 轮评估](runs/isaaclab_archive/go2_stand_selector_20261203/evaluation_0400/results.json) · [旧高层状态](runs/isaaclab_archive/go2_stand_selector_20261203/status.json)
 
 底层学习 Stand 使用 `--training-stage flat-stand`，从已评估的 TFGait 底层开始。训练在平地保留六种运动步态、变速和随机切换，并加入零速站立、行进后停车及再起步回合。当前 70 维底层观测中原恒为零的命令通道承载 Stand 进度，四个足端参考在站立阶段表示支撑。启动接管完成后，站立与运动始终执行 actor 的关节输出。奖励在站立阶段增加四足接触、静止和名义姿态目标，同时沿用原运动奖励。底层检查点通过 `learned_stand` 元数据选择该控制方式，旧检查点依旧执行对应的原有控制策略。[底层训练状态](runs/isaaclab_archive/go2_learned_stand_lowlevel_20261203/status.json)
 
 2026-12-03 已核对用户提供的 TFGait 全文，并将两种过渡调度器接入 WTW。原固定时间实现保持为默认选项。冻结同一底层的正式比较结果保存在 [切换调度器对照](runs/isaaclab_archive/go2_transition_compare_20261203/matched_entry/REPORT.md)，运行进度见 [对照状态](runs/isaaclab_archive/go2_transition_compare_20261203/matched_entry/status.json)。以下记录论文依据与移植边界。
 
-2026-12-03 已将第一阶段扩展为稳定步态、随机热切换和变速联合训练，并启动两种调度器各自的等预算底层训练。见 [训练与评估报告](runs/isaaclab/go2_transition_training_20261203/REPORT.md)、[当前后台状态](runs/isaaclab/go2_transition_training_20261203/status.json)。这里的新训练不能与先前冻结底层的对照结果混为一谈。
+2026-12-03 已将第一阶段扩展为稳定步态、随机热切换和变速联合训练，并启动两种调度器各自的等预算底层训练。见 [训练与评估报告](runs/isaaclab_archive/go2_transition_training_20261203/REPORT.md)、[当前后台状态](runs/isaaclab_archive/go2_transition_training_20261203/status.json)。这里的新训练不能与先前冻结底层的对照结果混为一谈。
 
 根据用户要求，本轮已改为两分支并行调度，均使用物理 GPU 1。切换调度时 BGS 已完成 600 轮，因此保留其训练结果和进行中的冷启动检查，同时启动 TFGait 正式训练；随后 BGS 的评估与 TFGait 的训练/评估并行。接管脚本为 [parallel_transition_jobs.py](isaaclab_port/parallel_transition_jobs.py)，原串行调度器状态保存在实验目录的 `serial_supervisor_state.json`，接管信息见 `parallel_execution.json`。只终止了本实验旧调度器，未中断其仿真子进程，也未重复启动 BGS 训练。
 
