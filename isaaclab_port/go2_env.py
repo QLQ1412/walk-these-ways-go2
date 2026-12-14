@@ -448,13 +448,14 @@ class Go2Env(DirectRLEnv):
         self.just_reset.zero_()
         return self._locomotion_observation()
 
-    def _locomotion_observation(self):
+    def _locomotion_observation(self, snapshot=True):
         if self.cfg.lowlevel_observation == 'paper69':
-            return {"policy": self.paper_locomotion.cache.clone()}
+            cache = self.paper_locomotion.cache
+            return {"policy": cache.clone() if snapshot else cache}
         history = self.history.flatten(1)
         if self.cfg.lowlevel_observation == 'wtw-paper69':
             return {"policy": torch.cat((history, self.paper_locomotion.cache), dim=-1)}
-        observations = {"policy": history.clone()}
+        observations = {"policy": history.clone() if snapshot else history}
         if self.wtw_fixed_training is not None:
             observations["privileged"] = self.wtw_fixed_training.privileged
         return observations
@@ -492,7 +493,9 @@ class Go2Env(DirectRLEnv):
             fell |= upright < .5
         timeout = self.episode_length_buf >= self.max_episode_length
         if self.cfg.terrain.terrain_type == "generator":
-            timeout |= (local[:, :2].abs() > 5.5).any(-1)
+            terrain_size = self.cfg.terrain.terrain_generator.size
+            terrain_limit = min(terrain_size) / 2. - .5
+            timeout |= (local[:, :2].abs() > terrain_limit).any(-1)
         return fell, timeout
 
     def _get_rewards(self):

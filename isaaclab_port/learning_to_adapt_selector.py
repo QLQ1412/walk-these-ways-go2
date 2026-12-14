@@ -54,14 +54,17 @@ def initialize_actor(model, directory, action_names, observations):
     released, mean, std = load_actor(directory, device)
     order = torch.tensor([ACTION_NAMES.index(name) for name in action_names], device=device)
     weights = released.state_dict()
-    # Keep the trained Go2 gait set and put the Stand logit at its Go2 index.
-    weights["6.weight"] = weights["6.weight"][order]
-    weights["6.bias"] = weights["6.bias"][order]
+    indices = getattr(model, "paper_action_indices", None)
+    if indices is None:
+        weights["6.weight"] = weights["6.weight"][order]
+        weights["6.bias"] = weights["6.bias"][order]
+    else:
+        torch.testing.assert_close(indices, order)
     model.mlp.load_state_dict(weights, strict=True)
     model.obs_normalizer.mean.copy_(mean)
     model.obs_normalizer.std.copy_(std)
     expected = released((observations["policy"] - mean) / std)[:, order]
-    actual = model.mlp(model.get_latent(observations))
+    actual = model.gait_logits(observations) if indices is not None else model.mlp(model.get_latent(observations))
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
     return float((actual - expected).abs().max())
 
@@ -84,8 +87,10 @@ class LearningToAdaptObservation:
     def reset(self):
         self.advance(torch.ones_like(self.last_choice, dtype=torch.bool))
 
-    def record(self, choice):
+    def record(self, choice, rule_stand=None):
         self.last_choice.copy_(self.choice_codes[choice])
+        if rule_stand is not None:
+            self.last_choice.masked_fill_(rule_stand, ACTION_NAMES.index("stand"))
         self.last_command.copy_(self.env.commands[:, :3])
 
     def advance(self, reset):

@@ -1,4 +1,5 @@
 """Train an event-rate gait selector over the frozen Walk These Ways controller."""
+import math
 from pathlib import Path
 
 import torch
@@ -12,6 +13,7 @@ from torch.distributions import Categorical, kl_divergence
 
 from gait_profiles import ADAPT_GAITS
 from go2_env import Go2Env
+import v8_selector
 
 NUM_GAITS = len(ADAPT_GAITS)
 PAPER_V3 = {
@@ -41,6 +43,30 @@ FIXED_POWER = {"tracking_scales": (.25, .20, .50), "tracking_weights": (1., .25,
                "survival_reward_per_s": 2., "fall_penalty": 2., "switch_cost": .01}
 FIXED_POWER_V8 = {**FIXED_POWER, "tracking_weights": (1., .125, .05), "power_weight": .08, "switch_cost": .003}
 FIXED_POWER_PROFILES = {"fixed-power": FIXED_POWER, "fixed-power-v8": FIXED_POWER_V8}
+V9_FLAT_REWARD = {
+    "forward_tracking_weight": 2.40,
+    "forward_tracking_scale_m_s": .20,
+    "lateral_tracking_weight": .10,
+    "lateral_tracking_scale_m_s": .20,
+    "yaw_tracking_weight": .05,
+    "yaw_tracking_scale_rad_s": .50,
+    "cot_weight": .10,
+    "cot_scale": 5.,
+    "torque_saturation_weight": .10,
+    "contact_phase_weight": 2.15,
+    "external_work_weight": .10,
+    "stand_mismatch_penalty": 4.,
+    "switch_weight": .40,
+}
+V9_COMMAND_SAMPLING = {
+    "moving_forward_m_s": (0., 2.),
+    "moving_speed_distribution": "uniform",
+    "zero_command_probability": .10,
+    "command_interval_s": 4.,
+    "ramp_duration_s": (0., .5),
+    "lateral_command_m_s": (-.06, .06),
+    "yaw_rate_command_rad_s": (-.12, .12),
+}
 HIGH_SPEED_CURRICULUM = {
     "vx_bins_m_s": (.5, .8, 1.5, 1.8, 2.2),
     "moving_bin_weights": (20, 15, 15, 20),
@@ -88,12 +114,12 @@ class GaitCategorical(Distribution):
 
     @property
     def mean(self):
-        values = torch.arange(self.input_dim, device=self.distribution.probs.device)
+        values = torch.arange(self.distribution.probs.shape[-1], device=self.distribution.probs.device)
         return (self.distribution.probs * values).sum(-1, keepdim=True)
 
     @property
     def std(self):
-        values = torch.arange(self.input_dim, device=self.distribution.probs.device)
+        values = torch.arange(self.distribution.probs.shape[-1], device=self.distribution.probs.device)
         variance = (self.distribution.probs * (values - self.mean).square()).sum(-1, keepdim=True)
         return variance.sqrt()
 
@@ -121,15 +147,32 @@ class StandGaitCategorical(GaitCategorical):
 class TransitionMaskedGaitActor(MLPModel):
     """Keep the current gait while the scheduler cannot accept a new one."""
 
+    def gait_logits(self, obs):
+        return self.mlp(self.get_latent(obs))
+
     def forward(self, obs, masks=None, hidden_state=None, stochastic_output=False):
         if masks is not None:
             obs = unpad_trajectories(obs, masks)
-        logits = self.mlp(self.get_latent(obs))
+        logits = self.gait_logits(obs)
         logits = logits.masked_fill(~obs["gait_mask"], torch.finfo(logits.dtype).min)
         if stochastic_output:
             self.distribution.update(logits)
             return self.distribution.sample()
         return self.distribution.deterministic_output(logits)
+
+
+class ReleasedTransitionMaskedGaitActor(TransitionMaskedGaitActor):
+    """Keep the full published network and expose only the configured gaits."""
+
+    def __init__(self, *args, action_names, **kwargs):
+        from learning_to_adapt_selector import ACTION_NAMES
+
+        super().__init__(*args, **kwargs)
+        self.register_buffer("paper_action_indices",
+                             torch.tensor([ACTION_NAMES.index(name) for name in action_names]))
+
+    def gait_logits(self, obs):
+        return super().gait_logits(obs).index_select(-1, self.paper_action_indices)
 
 
 def configure_adapt_terrain(cfg, seed):
@@ -145,6 +188,22 @@ def configure_adapt_terrain(cfg, seed):
             seed=seed, size=(16., 16.), border_width=10., num_rows=len(PAPER_TERRAIN_HEIGHTS), num_cols=6,
             horizontal_scale=.10, vertical_scale=.002, curriculum=True,
             sub_terrains={"fractal": HfTerrainBaseCfg(function=paper_fractal_terrain, border_width=.3)},
+        )
+        return
+    if cfg.terrain_profile == "flat-fractal":
+        from isaaclab.terrains.height_field.hf_terrains_cfg import HfTerrainBaseCfg
+        from terrain_profiles import mixed_fractal_terrain
+
+        cfg.terrain.max_init_terrain_level = 3
+        cfg.terrain.terrain_generator = TerrainGeneratorCfg(
+            seed=seed, size=(16., 16.), border_width=10., num_rows=4, num_cols=6,
+            horizontal_scale=.10, vertical_scale=.002, curriculum=True,
+            sub_terrains={
+                "flat": MeshPlaneTerrainCfg(proportion=.5),
+                "fractal": HfTerrainBaseCfg(
+                    function=mixed_fractal_terrain, proportion=.5, border_width=.3,
+                ),
+            },
         )
         return
     cfg.terrain.terrain_generator = TerrainGeneratorCfg(
@@ -178,17 +237,28 @@ def configure_adapt_terrain(cfg, seed):
 class AdaptationEnv(Go2Env):
     def __init__(self, cfg, commands, motor, randomize_commands, render_mode=None, gait_profiles=ADAPT_GAITS,
                  forward_tracking_weight=None, high_speed_curriculum=False, zero_to_two=False,
-                 stand_mismatch_weight=0.):
+                 stand_mismatch_weight=0., v8_curriculum=False, pause_transition_reward=False,
+                 paper_contact_weight=0., paper_low_speed_tracking_weight=0.):
         super().__init__(cfg, commands, motor, render_mode=render_mode)
         self.gait_profiles = gait_profiles
         self.stand_index = len(gait_profiles)
         self.randomize_commands = randomize_commands
         self.stand_mismatch_weight = stand_mismatch_weight
         self.paper_commands = randomize_commands and cfg.terrain_profile == "paper-fractal"
+        self.v8_reward_settings = v8_selector.REWARD_PROFILES.get(cfg.selector_reward)
+        self.v8_weighted = cfg.selector_reward == "v8-weighted"
+        self.transition_reward_paused = (
+            torch.zeros(self.num_envs, dtype=torch.bool, device=self.device) if pause_transition_reward else None
+        )
+        self.v8_curriculum = v8_curriculum
+        self.paper_contact_weight = paper_contact_weight
+        self.paper_low_speed_tracking_weight = paper_low_speed_tracking_weight
+        self.ramped_commands = self.paper_commands or (randomize_commands and self.v8_curriculum)
         self.speed_weighted_reward = cfg.selector_reward == "paper-v4"
         self.fixed_metric_reward = cfg.selector_reward == "fixed-metrics"
+        self.v9_fixed_reward = cfg.selector_reward == "v9-flat"
         self.uses_axis_tracking = cfg.selector_reward in ("paper-v3", "paper-v4", "fixed-metrics")
-        self.uses_paper_reward = cfg.selector_reward == "paper" or self.uses_axis_tracking
+        self.uses_paper_reward = cfg.selector_reward in ("paper", "v9-flat") or self.uses_axis_tracking
         self.reward_term_names = PAPER_V4_REWARD_TERMS if self.speed_weighted_reward else PAPER_V3_REWARD_TERMS
         if self.fixed_metric_reward:
             self.reward_term_names = FIXED_METRIC_TERMS
@@ -205,6 +275,14 @@ class AdaptationEnv(Go2Env):
             self.vx_bins = self.commands.new_tensor(bins)
         if randomize_commands and zero_to_two:
             self.vx_bins = self.commands.new_tensor((0., .5, 1., 1.5, 2.))
+        if self.v8_curriculum and randomize_commands:
+            if self.v9_fixed_reward:
+                self.vx_bins = self.commands.new_tensor((0., .5, 1., 1.5, 2.))
+                self.vx_bin_cdf = None
+            else:
+                self.vx_bins = self.commands.new_tensor(v8_selector.CURRICULUM["forward_bins_m_s"])
+                weights = self.commands.new_tensor(v8_selector.CURRICULUM["forward_bin_weights"]).cumsum(0)
+                self.vx_bin_cdf = weights[:-1] / weights[-1]
         if self.uses_axis_tracking:
             weights = PAPER_V3["tracking_weights"]
             if forward_tracking_weight is not None:
@@ -234,20 +312,27 @@ class AdaptationEnv(Go2Env):
             self.power_tracking_weights = self.commands.new_tensor(self.fixed_power_settings["tracking_weights"])
         self.energy = self._body_energy()
         self.command_rate = torch.zeros_like(self.commands[:, :3])
-        if self.paper_commands:
+        if self.ramped_commands:
             self.command_target = torch.zeros_like(self.command_rate)
             self.command_increment = torch.zeros_like(self.command_rate)
             self.command_ticks_left = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.metrics = torch.zeros(self.num_envs, 4, device=self.device)
         self.foot_body_ids, _ = self.robot.find_bodies(self.foot_paths, preserve_order=True)
-        if self.uses_paper_reward:
+        if self.uses_paper_reward or self.v8_weighted:
             base_ids, _ = self.robot.find_bodies("base")
             self.base_inertia = self.robot.data.body_inertia.torch[:, base_ids[0]].reshape(-1, 3, 3).clone()
             slowest_frequency = min(gait[0] for gait in gait_profiles.values())
             history_size = round(1. / (self.step_dt * slowest_frequency)) + 1
             self.work_history = self.commands.new_zeros(self.num_envs, history_size)
+        if self.uses_paper_reward:
             self.paper_action = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
             self.paper_switched = torch.zeros_like(self.paper_action, dtype=torch.bool)
+        self.paper_stand_handoff = (torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+                                     if self.v8_curriculum and cfg.selector_reward in ("paper", "v9-flat") and cfg.enable_stand
+                                     else None)
+        if self.v8_weighted:
+            self.preference_mix = self.commands.new_zeros(self.num_envs, 2)
+            self.accepted_switch = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
     def body_clearance(self):
         data = self.robot.data
@@ -281,6 +366,21 @@ class AdaptationEnv(Go2Env):
         linear, angular = data.root_lin_vel_b.torch, data.root_ang_vel_b.torch
         measured = torch.cat((linear[:, :2], angular[:, 2:]), -1)
         error = measured - self.commands[:, :3]
+        if self.v8_reward_settings is not None:
+            reward_dt = self.step_dt
+            if self.transition_reward_paused is not None:
+                reward_dt = self.step_dt * ~self.transition_reward_paused
+            self.v8_terms = v8_selector.reward_terms(error, data.projected_gravity_b.torch,
+                angular, self.torque, data.joint_vel.torch[:, self.joints], self.mass,
+                self.reset_terminated, reward_dt, self.v8_reward_settings, linear[:, 0])
+            if self.v8_weighted:
+                self._update_paper_metrics(self.replay_contacts, self.replay_stance)
+                self.v8_terms["switch"] = (-self.step_dt * self.v8_reward_settings["paper_switch_weight"]
+                    * paper_psi(self.metrics.sum(-1)) * self.accepted_switch)
+                self.v8_terms["gait_preference"] = v8_selector.gait_preference_bonus(
+                    self.commands[:, 0], error[:, 0], self.preference_mix, self.replay_upright, angular,
+                    self.reset_terminated, self.step_dt, self.v8_reward_settings)
+            return reward_dt * self.v8_reward_settings["survival_per_s"] + sum(self.v8_terms.values())
         if self.uses_paper_reward:
             return self._paper_reward(error)
         if self.fixed_power_settings is not None:
@@ -361,8 +461,8 @@ class AdaptationEnv(Go2Env):
             return self.step_dt * (healthy * (3 * track + .5 * heading + stand_reward) - cost - stability) - 5 * self.reset_terminated.float()
         return self.step_dt * healthy * (2 * track + metric_reward + .5 * heading) - 5 * self.reset_terminated.float()
 
-    def _paper_reward(self, velocity_error):
-        """Full gait selection objective, equations (7) and (10)–(15)."""
+    def _update_paper_metrics(self, contacts, desired_contacts):
+        """Evaluate the four metrics before Isaac Lab resets a robot."""
         command = self.commands[:, :3]
         command_speed = command.norm(dim=-1)
         stopped = (command == 0.).all(dim=-1)
@@ -371,15 +471,47 @@ class AdaptationEnv(Go2Env):
         cot_denominator = self.mass * 9.81 * command_speed.masked_fill(stopped, 1.)
         cot = (power / cot_denominator).masked_fill(stopped, 0.)
         saturation = (self.torque / self.limits).abs().mean(-1)
-        desired_contacts = self._foot_phase() < self.commands[:, 8:9]
-        contact_error = (self.foot_contacts() != desired_contacts).float().mean(-1)
+        contact_error = (contacts != desired_contacts).float().mean(-1)
         work = self._paper_cycle_work()
         self.metrics.copy_(torch.stack((cot, saturation, contact_error, work), dim=-1))
         if self.cfg.transition_trace:
             self.replay_metrics = self.metrics.clone()
+        return cot, stopped
+
+    def _paper_reward(self, velocity_error):
+        """Full gait selection objective, equations (7) and (10)–(15)."""
+        command = self.commands[:, :3]
+        cot, stopped = self._update_paper_metrics(
+            self.foot_contacts(), self._foot_phase() < self.commands[:, 8:9])
 
         stand_mismatch = (self.paper_action == self.stand_index) != stopped
+        if self.v8_curriculum and not self.cfg.enable_stand:
+            stand_mismatch = torch.zeros_like(stopped)
         smoothness = paper_psi(self.metrics.sum(-1)) * self.paper_switched
+        if self.v9_fixed_reward:
+            quality = paper_psi(self.metrics)
+            forward_quality = torch.exp(-(
+                velocity_error[:, 0] / V9_FLAT_REWARD["forward_tracking_scale_m_s"]
+            ).square())
+            lateral_quality = paper_psi(
+                velocity_error[:, 1] / V9_FLAT_REWARD["lateral_tracking_scale_m_s"]
+            )
+            yaw_quality = paper_psi(
+                velocity_error[:, 2] / V9_FLAT_REWARD["yaw_tracking_scale_rad_s"]
+            )
+            cot_quality = paper_psi(cot / V9_FLAT_REWARD["cot_scale"])
+            reward = (
+                V9_FLAT_REWARD["forward_tracking_weight"] * forward_quality
+                + V9_FLAT_REWARD["lateral_tracking_weight"] * lateral_quality
+                + V9_FLAT_REWARD["yaw_tracking_weight"] * yaw_quality
+                + V9_FLAT_REWARD["cot_weight"] * cot_quality
+                + V9_FLAT_REWARD["torque_saturation_weight"] * quality[:, 1]
+                + V9_FLAT_REWARD["contact_phase_weight"] * quality[:, 2]
+                + V9_FLAT_REWARD["external_work_weight"] * quality[:, 3]
+                - V9_FLAT_REWARD["stand_mismatch_penalty"] * stand_mismatch
+                - V9_FLAT_REWARD["switch_weight"] * smoothness
+            )
+            return reward
         if self.uses_axis_tracking:
             tracking_quality = paper_psi(velocity_error / self.tracking_scales)
             tracking = tracking_quality * self.tracking_weights
@@ -421,7 +553,18 @@ class AdaptationEnv(Go2Env):
                     stand_penalty[:, None], switch_penalty[:, None]), dim=-1)
             return tracking.sum(-1) + (cot_reward + gait_reward.sum(-1)) - .4 * (10. * stand_mismatch + smoothness)
         tracking = paper_psi(velocity_error.square().sum(-1))
-        return .4 * (tracking - 10. * stand_mismatch - smoothness) + paper_psi(self.metrics).sum(-1)
+        reward = .4 * (tracking - 10. * stand_mismatch - smoothness) + paper_psi(self.metrics).sum(-1)
+        if self.paper_contact_weight or self.paper_low_speed_tracking_weight:
+            cost = self.paper_contact_weight * self.metrics[:, 2]
+            if self.paper_low_speed_tracking_weight:
+                cost += self.paper_low_speed_tracking_weight * v8_selector.low_speed_forward_loss(velocity_error[:, 0])
+            if self.cfg.enable_stand:
+                cost.masked_fill_(self.paper_action == self.stand_index, 0.)
+            reward -= v8_selector.low_speed_reward_window(command[:, 0]) * cost
+        if self.paper_stand_handoff is not None:
+            # The forced Trot bridge has no locomotion credit. Keep the Stand mismatch term.
+            reward = torch.where(self.paper_stand_handoff, -4. * stand_mismatch, reward)
+        return reward
 
     def _paper_cycle_work(self):
         from isaaclab.utils.math import quat_apply_inverse
@@ -477,18 +620,48 @@ class AdaptationEnv(Go2Env):
 
     def sample_commands(self, ids):
         old = self.commands[ids, :3]
+        if self.v9_fixed_reward:
+            at_reset = self.control_steps[ids] == 0
+            old = torch.where(at_reset[:, None], 0., old)
+            random = torch.rand(len(ids), 5, device=self.device)
+            forward = 2. * random[:, 0]
+            lateral = .12 * random[:, 1] - .06
+            yaw = .24 * random[:, 2] - .12
+            destination = torch.stack((forward, lateral, yaw), dim=-1)
+            if self.cfg.enable_stand:
+                destination[random[:, 3] < V9_COMMAND_SAMPLING["zero_command_probability"]] = 0.
+            seconds = .5 * random[:, 4]
+            self.set_command_ramp(ids, old, destination, seconds)
+            return
+        if self.v8_curriculum:
+            at_reset = self.control_steps[ids] == 0
+            old = torch.where(at_reset[:, None], 0., old)
+            random = torch.rand(len(ids), 7, device=self.device)
+            destination, seconds, hold = v8_selector.sample_targets(
+                old, self.sample_forward(random[:, 5]), at_reset, random[:, :5])
+            if self.cfg.enable_stand:
+                stop = ~hold & (destination[:, 0] <= 1.1) & (random[:, 6] < v8_selector.STAND_LOW_TARGET_STOP_PROBABILITY)
+                destination[stop] = 0.
+            self.set_command_ramp(ids, old, destination, seconds)
+            kick = (random[:, 6] < v8_selector.CURRICULUM["lateral_kick_probability_on_hold"]) & hold
+            kick_ids = ids[kick]
+            if len(kick_ids):
+                lo, hi = v8_selector.CURRICULUM["lateral_kick_m_s"]
+                magnitude = lo + (hi - lo) * torch.rand(len(kick_ids), device=self.device)
+                signed = torch.where(torch.rand_like(magnitude) < .5, -magnitude, magnitude)
+                data = self.robot.data
+                velocity = torch.cat((data.root_lin_vel_w.torch[kick_ids],
+                                      data.root_ang_vel_w.torch[kick_ids]), dim=-1)
+                velocity[:, 1] += signed
+                self.robot.write_root_velocity_to_sim_index(root_velocity=velocity, env_ids=kick_ids)
+            return
         values = torch.rand(len(ids), 3, device=self.device)
         if self.paper_commands:
             forward = 1.5 * values[:, 0] if self.vx_bins is None else self.sample_forward(values[:, 0])
             command = torch.stack((forward, torch.zeros_like(forward), 2. * values[:, 1] - 1.), dim=-1)
             if self.cfg.enable_stand:
                 command[torch.rand(len(ids), device=self.device) < .2] = 0.
-            ticks = (values[:, 2] * (.5 / self.step_dt)).round().long()
-            self.command_target[ids] = command
-            self.command_ticks_left[ids] = ticks
-            self.command_increment[ids] = (command - old) / ticks.clamp_min(1)[:, None]
-            self.commands[ids, :3] = torch.where(ticks[:, None] == 0, command, old)
-            self.command_rate[ids] = self.commands[ids, :3] - old
+            self.set_command_ramp(ids, old, command, values[:, 2] * .5)
             return
         # Default range for selector objectives without speed bins.
         command = values * self.commands.new_tensor([.7, .2, .4]) + self.commands.new_tensor([.5, -.1, -.2])
@@ -511,7 +684,16 @@ class AdaptationEnv(Go2Env):
                     else torch.bucketize(draw, self.vx_bin_cdf))
         return torch.lerp(self.vx_bins[interval], self.vx_bins[interval + 1], fraction)
 
-    def advance_paper_commands(self, reset):
+    def set_command_ramp(self, ids, old, target, seconds):
+        ticks = (seconds / self.step_dt).round().long()
+        self.command_target[ids] = target
+        self.command_ticks_left[ids] = ticks
+        self.command_increment[ids] = (target - old) / ticks.clamp_min(1)[:, None]
+        current = torch.where(ticks[:, None] == 0, target, old)
+        self.commands[ids, :3] = current
+        self.command_rate[ids] = current - old
+
+    def advance_command_ramp(self, reset):
         current = self.commands[:, :3]
         ticks = self.command_ticks_left
         updated = torch.where(ticks[:, None] == 1, self.command_target, current + self.command_increment)
@@ -520,18 +702,30 @@ class AdaptationEnv(Go2Env):
         current.add_(self.command_rate)
         ticks.sub_(moving.long())
 
+    def _get_observations(self):
+        if getattr(self, "v8_curriculum", False):
+            # Isaac Lab calls this before the next scheduler command is ready.
+            # The wrapper samples the history when the frozen actor runs.
+            return self._locomotion_observation(snapshot=not self.v8_weighted)
+        return super()._get_observations()
+
+    def observe_locomotion(self):
+        return super()._get_observations()
+
 
 class GaitSelectorEnv(RslRlVecEnvWrapper):
     """Apply gait decisions while keeping the frozen locomotion actor at 50 Hz."""
 
-    def __init__(self, env, low_policy, initial_gait, hold_steps=10, paper_observation=False, mask_transitions=False):
+    def __init__(self, env, low_policy, initial_gait, hold_steps=10, paper_observation=False,
+                 mask_transitions=False, dwell_cycles=0., rule_pd_stand=False, cooldown_seconds=0.):
         self.low_policy = low_policy
         self.low_action = torch.zeros_like(env.actions)
         self.hold_steps = hold_steps
         self.initial_gait = initial_gait
         self.gait_table = env.commands.new_tensor(list(env.gait_profiles.values()))
         self.action_names = (*env.gait_profiles, "stand") if env.cfg.enable_stand else tuple(env.gait_profiles)
-        if env.cfg.enable_stand:
+        self.rule_pd_stand = rule_pd_stand
+        if env.cfg.enable_stand or rule_pd_stand:
             from stand_control import StandControl
             env.stand_control = StandControl(env.commands)
         self.gait = torch.full((env.num_envs,), initial_gait, device=env.device, dtype=torch.long)
@@ -542,6 +736,8 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
         self.mask_transitions = mask_transitions
         self.log_fast_gaits = False
         self.low_step_count = 0
+        self.cooldown_steps = round(cooldown_seconds / env.step_dt)
+        self.cooldown_until = torch.zeros_like(self.gait) if self.cooldown_steps else None
         self.last_state = env.commands.new_zeros(env.num_envs, 5)
         self.last_upright = env.commands.new_ones(env.num_envs)
         self.last_heading_error = env.commands.new_zeros(env.num_envs)
@@ -549,6 +745,15 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
         self.transition_start = env.commands[:, 4:9].clone()
         self.transition_elapsed = env.commands.new_full((env.num_envs,), env.cfg.selector_transition_s)
         self.transition_source = self.gait.clone()
+        if env.v8_weighted:
+            self.preferred_gaits = env.commands.new_tensor(
+                [(name == "trotting", name == "running") for name in self.action_names])
+        self.dwell_until = None
+        if dwell_cycles:
+            self.dwell_until = torch.zeros_like(self.gait)
+            self.dwell_steps = (dwell_cycles / (self.gait_table[:, 0] * env.step_dt)).round().long()
+            self.recovery_choices = torch.tensor(
+                [name in ("pronking", "limping") for name in self.action_names], device=env.device)
         self.scheduler = None
         if env.cfg.transition_method != "fixed":
             from gait_transition import GaitTransition
@@ -574,6 +779,10 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
         self.transition_start.copy_(self.env.commands[:, 4:9])
         self.transition_elapsed.fill_(self.env.cfg.selector_transition_s)
         self.transition_source.fill_(self.initial_gait)
+        if self.dwell_until is not None:
+            self.dwell_until.zero_()
+        if self.cooldown_until is not None:
+            self.cooldown_until.zero_()
         if self.scheduler is not None:
             self.scheduler.reset(slice(None), self.env.commands[:,4:9])
         if self.env.uses_paper_reward:
@@ -585,20 +794,19 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
     def _step_locomotion(self):
         env = self.env
         if env.common_step_counter % env.cfg.locomotion_stride == 0:
-            self.low_action.copy_(self.low_policy(env._get_observations()))
+            self.low_action.copy_(self.low_policy(env.observe_locomotion()))
         _, reward, terminated, truncated, _ = env.step(self.low_action)
         if env.cfg.locomotion_stride > 1:
             self.low_action.masked_fill_((terminated | truncated)[:, None], 0.)
-        if env.paper_commands:
-            env.advance_paper_commands(terminated | truncated)
+        if env.ramped_commands:
+            env.advance_command_ramp(terminated | truncated)
         return reward, terminated, truncated
 
     def get_observations(self):
         if self.paper_observation is not None:
             observations = {"policy": self.paper_observation.observe()}
             if self.mask_transitions:
-                keep = nn.functional.one_hot(self.target_gait(), len(self.action_names)).bool()
-                observations["gait_mask"] = self._gait_change_ready(self._scheduler_active())[:, None] | keep
+                observations["gait_mask"] = self._valid_gaits()
             return TensorDict(observations, batch_size=[self.num_envs])
         env = self.env
         data = env.robot.data
@@ -622,7 +830,29 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
                 (env.control_steps * env.step_dt / 1.2).clamp(0, 1)[:, None]), dim=-1)
         if env.stand_control is not None:
             state = torch.cat((state, env.stand_control.weight[:, None]), dim=-1)
-        return TensorDict({"policy": state}, batch_size=[self.num_envs])
+        observations = {"policy": state}
+        if self.mask_transitions:
+            observations["gait_mask"] = self._valid_gaits()
+        return TensorDict(observations, batch_size=[self.num_envs])
+
+    def _valid_gaits(self):
+        current = self.gait if self.rule_pd_stand else self.target_gait()
+        keep = nn.functional.one_hot(current, len(self.action_names)).bool()
+        available = self._gait_change_ready(self._scheduler_active())[:, None]
+        if self.rule_pd_stand:
+            available = available & ~self._rule_controls_gait()[:, None]
+        if self.env.paper_stand_handoff is not None:
+            available = available & self.env.stand_control.settled[:, None]
+        if self.dwell_until is not None:
+            data = self.env.robot.data
+            tipped = -data.projected_gravity_b.torch[:, 2] < math.cos(math.radians(10.))
+            fast_rotation = data.root_ang_vel_b.torch[:, :2].square().sum(-1) > 2.**2
+            recovery = (tipped | fast_rotation) & ~self.recovery_choices[self.gait]
+            available = available & ((self.low_step_count >= self.dwell_until)[:, None]
+                                     | (recovery[:, None] & self.recovery_choices))
+        if self.cooldown_until is not None:
+            available = available & (self.low_step_count >= self.cooldown_until)[:, None]
+        return available | keep
 
     def target_gait(self):
         stand = self.env.stand_control
@@ -641,28 +871,76 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
             ready &= self.env.control_steps >= round(1.2 / self.env.step_dt)
         return ready
 
+    def _wants_rule_stand(self):
+        env = self.env
+        command = env.command_target if env.ramped_commands else env.commands[:, :3]
+        return (command == 0.).all(dim=-1)
+
+    def _rule_controls_gait(self):
+        stand = self.env.stand_control
+        return self._wants_rule_stand() | stand.requested | (stand.progress > 0.)
+
     @torch.no_grad()
     def step(self, actions):
         env = self.env
         requested = actions.reshape(-1).long()
-        track_stand = env.cfg.enable_stand and (env.stand_mismatch_weight or self.log_fast_gaits)
+        rule_stand = self._rule_controls_gait() if self.rule_pd_stand else None
+        v8_command = env.commands[:, 0].clone() if env.v8_curriculum and env.randomize_commands else None
+        selectable_stand = env.paper_stand_handoff is not None
+        track_stand = env.cfg.enable_stand and (env.stand_mismatch_weight or self.log_fast_gaits or selectable_stand)
         if track_stand:
             stopped = (env.commands[:, :3] == 0.).all(dim=-1)
             wants_stand = requested == env.stand_index
+        if selectable_stand:
+            settled_before = env.stand_control.settled
         if self.paper_observation is not None:
-            self.paper_observation.record(requested)
+            self.paper_observation.record(requested, rule_stand)
         if env.uses_paper_reward:
             # Equation (15) uses the selector's output, including requests
             # temporarily held by the scheduler or bridged through Trot.
-            env.paper_switched.copy_(requested != env.paper_action)
+            previous = env.paper_action
+            if rule_stand is not None:
+                previous = torch.where(previous == env.stand_index, self.gait, previous)
+            env.paper_switched.copy_(requested != previous)
             env.paper_action.copy_(requested)
+            if rule_stand is not None:
+                env.paper_switched.masked_fill_(rule_stand, False)
+                env.paper_action.masked_fill_(rule_stand, env.stand_index)
         if self.scheduler is not None or env.cfg.selector_transition_s > .100001:
-            obs, reward, done, info = self._step_smooth(requested)
+            obs, reward, done, info = self._step_smooth(requested, rule_stand)
         else:
             obs, reward, done, info = self._step_fixed(requested)
+        if rule_stand is not None:
+            reward.masked_fill_(rule_stand, 0.)
+            info["rule_stand"] = rule_stand
+            info["log"]["Stand/rule_control_fraction"] = rule_stand.float().mean()
+        if v8_command is not None:
+            log = info["log"]
+            for label, mask in (("low", v8_command <= 1.1), ("high", v8_command >= 1.8)):
+                if rule_stand is not None:
+                    mask = mask & ~rule_stand
+                if selectable_stand:
+                    mask = mask & settled_before & ~stopped
+                count = mask.sum().clamp_min(1)
+                log[f"V8/{label}_exposure"] = mask.float().mean()
+                for gait in ("trotting", "running"):
+                    index = self.action_names.index(gait)
+                    log[f"V8/{label}_{gait}_requests"] = (mask & (requested == index)).sum() / count
+                if label == "low" and env.paper_contact_weight:
+                    log["V8/low_contact_error"] = (mask * env.metrics[:, 2]).sum() / count
+                if label == "low" and env.paper_low_speed_tracking_weight:
+                    squared_error = (self.last_state[:, 0] - v8_command).square()
+                    log["V8/low_forward_rmse"] = ((mask * squared_error).sum() / count).sqrt()
+            if env.v8_reward_settings is not None:
+                for name, value in env.v8_terms.items():
+                    log[f"V8/{name}_last_tick"] = value.mean()
+            if env.transition_reward_paused is not None:
+                log["V8/transition_reward_paused"] = env.transition_reward_paused.float().mean()
         if env.uses_paper_reward:
             env.paper_action.copy_(torch.where(done.bool(), self.target_gait(), env.paper_action))
             reward /= self.hold_steps
+            if env.v8_curriculum:
+                reward *= env.step_dt
         if track_stand:
             mismatch = wants_stand != stopped
             if env.stand_mismatch_weight:
@@ -674,6 +952,14 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
                     "Stand/zero_executed": (stopped & standing).float().mean(),
                     "Stand/moving_requested": (~stopped & wants_stand).float().mean(),
                     "Stand/moving_executed": (~stopped & standing).float().mean()})
+            if selectable_stand:
+                stand_log = info["log"]
+                zero_ready = stopped & settled_before
+                moving_ready = ~stopped & settled_before
+                stand_log["Stand/zero_velocity_exposure"] = stopped.float().mean()
+                stand_log["Stand/choice_at_zero"] = (zero_ready & wants_stand).sum() / zero_ready.sum().clamp_min(1)
+                stand_log["Stand/choice_while_moving"] = (moving_ready & wants_stand).sum() / moving_ready.sum().clamp_min(1)
+                stand_log["Stand/physical_pd_fraction"] = (env.stand_control.weight >= 1.).float().mean()
         return obs, reward, done, info
 
     def _step_fixed(self, requested):
@@ -726,7 +1012,7 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
         info = {"time_outs": timeouts, "log": {"Selector/fall_rate": self.last_falls.float().mean()}}
         return self.get_observations(), cumulative, done.long(), info
 
-    def _step_smooth(self, requested):
+    def _step_smooth(self, requested, rule_stand=None):
         env = self.env
         if self.log_fast_gaits:
             policy_request = requested
@@ -739,10 +1025,12 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
         scheduled = self._scheduler_active()
         duration = self.scheduler.duration if scheduled else env.cfg.selector_transition_s
         ready = self._gait_change_ready(scheduled)
+        if self.dwell_until is not None or self.cooldown_until is not None:
+            ready &= self._valid_gaits().gather(1, requested[:, None]).squeeze(1)
         stand = env.stand_control
         stand_changed = torch.zeros_like(ready)
         if stand is not None:
-            want_stand = requested == env.stand_index
+            want_stand = self._wants_rule_stand() if self.rule_pd_stand else requested == env.stand_index
             stand_changed = stand.request(want_stand, ready)
             # Trot is the bridge into and out of the standing controller.
             # A Stand request blocked during startup must still map to a
@@ -750,6 +1038,14 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
             use_trot = want_stand | stand.requested | (stand.progress > 0.) | stand_changed
             requested = torch.where(use_trot, 0, requested)
         changed = (requested != self.gait) & ready
+        if self.cooldown_until is not None:
+            accepted_change = changed | stand_changed
+            self.cooldown_until.copy_(torch.where(
+                accepted_change,
+                torch.full_like(self.cooldown_until, self.low_step_count + self.cooldown_steps),
+                self.cooldown_until,
+            ))
+        policy_changed = changed if rule_stand is None else changed & ~rule_stand
         self.transition_source[changed] = self.gait[changed]
         self.transition_start[changed] = env.commands[changed, 4:9]
         self.transition_elapsed[changed] = 0.
@@ -766,7 +1062,13 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
         self.last_falls.zero_()
         self.last_min_height.fill_(float("inf"))
         for index in range(self.hold_steps):
+            if env.transition_reward_paused is not None:
+                # Include the tick that completes the transition.
+                env.transition_reward_paused.copy_(~self.scheduler.ready if scheduled
+                    else self.transition_elapsed < duration - 1e-6)
             if scheduled:
+                if self.dwell_until is not None:
+                    was_transitioning = ~self.scheduler.ready
                 profile, _ = self.scheduler.advance()
                 self.transition_elapsed.copy_(self.scheduler.elapsed)
                 progress = self.scheduler.progress
@@ -777,19 +1079,25 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
                 profile = self.transition_start + blend[:, None] * delta
                 profile[:, 1:4] = profile[:, 1:4].remainder(1.)
             env.commands[:, 4:9] = torch.where(done[:, None], self.gait_table[self.initial_gait], profile)
+            if env.v8_weighted:
+                env.preference_mix.copy_(torch.lerp(self.preferred_gaits[self.transition_source],
+                    self.preferred_gaits[self.gait], progress[:, None]))
+                env.accepted_switch.copy_(changed if index == 0 else torch.zeros_like(changed))
             if self.scheduler is not None and not scheduled:
                 # Identical fixed-controller warm-up for matched-entry tests.
                 # Preserve the actual WTW phase during this warm-up; canonical
                 # leg offsets are equivalent modulo one cycle at each frame.
                 self.scheduler.reset(slice(None),env.commands[:,4:9])
             if stand is not None:
+                if env.paper_stand_handoff is not None:
+                    env.paper_stand_handoff.copy_(~stand.settled | stand_changed)
                 stand.advance(env.commands[:, :3], env.step_dt)
             age = env.control_steps.clone() if self.trace_callback is not None else None
             command = env.commands[:,:3].clone() if self.trace_callback is not None else None
             reward, terminated, truncated = self._step_locomotion()
             if self.trace_callback is not None:
                 self.trace_callback(self, ~done, terminated, truncated,
-                    changed if index == 0 else torch.zeros_like(changed), profile, progress, duration, age, command)
+                    policy_changed if index == 0 else torch.zeros_like(changed), profile, progress, duration, age, command)
             cumulative += torch.where(done, 0., reward)
             height = (env.body_clearance() if env.cfg.terrain_profile == "challenging" else
                       env.replay_state[:,3] - env.terrain.env_origins[:,2])
@@ -804,27 +1112,47 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
             done |= terminated | truncated
             if self.scheduler is not None:
                 self.scheduler.reset(finished, self.gait_table[self.initial_gait].expand(int(finished.sum()),-1))
+            if scheduled and self.dwell_until is not None:
+                settled = was_transitioning & self.scheduler.ready & ~done
+                self.dwell_until.copy_(torch.where(settled,
+                    self.low_step_count + 1 + self.dwell_steps[self.gait], self.dwell_until))
             self.low_step_count += 1
             if self.paper_observation is not None:
                 self.paper_observation.advance(terminated | truncated)
             if self.frame_callback is not None and self.low_step_count % round(.04 / env.step_dt) == 0:
-                self.frame_callback(self, self.active_gait())
+                active = self.active_gait()
+                if rule_stand is not None:
+                    active = torch.where(rule_stand & (active != env.stand_index), env.stand_index + 1, active)
+                self.frame_callback(self, active)
         self.gait[done] = self.initial_gait
+        if self.dwell_until is not None:
+            self.dwell_until.masked_fill_(done, 0)
+        if self.cooldown_until is not None:
+            self.cooldown_until.masked_fill_(done, 0)
         self.transition_start[done] = self.gait_table[self.initial_gait]
         self.transition_elapsed[done] = env.cfg.selector_transition_s
         if self.scheduler is not None:
             self.scheduler.reset(done, self.gait_table[self.initial_gait].expand(int(done.sum()),-1))
         env.commands[done, 4:9] = self.gait_table[self.initial_gait]
         if env.randomize_commands:
-            crossed = (env.episode_length_buf % round(4 / env.step_dt) < self.hold_steps) & ~done
-            env.command_rate.zero_()
+            command_interval = v8_selector.CURRICULUM["command_interval_s"] if env.v8_curriculum else 4.
+            crossed = (env.episode_length_buf % round(command_interval / env.step_dt) < self.hold_steps) & ~done
+            if not env.v8_curriculum:
+                env.command_rate.zero_()
             env.sample_commands(crossed.nonzero().flatten())
         info = {"time_outs": timeouts, "log": {"Selector/fall_rate": self.last_falls.float().mean(),
-                "Selector/switch_rate": changed.float().mean(), "Selector/cot": env.metrics[:,0].mean(),
+                "Selector/switch_rate": policy_changed.float().mean(), "Selector/cot": env.metrics[:,0].mean(),
                 "Selector/transition_fraction": ((~self.scheduler.ready).float().mean() if scheduled
                     else (self.transition_elapsed < duration).float().mean())}}
         for index, name in enumerate(env.gait_profiles):
-            info["log"]["Selector/gait_" + name] = (self.gait == index).float().mean()
+            selected = self.gait == index
+            if rule_stand is not None:
+                selected = selected & ~rule_stand
+            if env.paper_stand_handoff is not None:
+                selected = selected & ~env.paper_stand_handoff & ~stand.requested
+            info["log"]["Selector/gait_" + name] = selected.float().mean()
+        if self.dwell_until is not None:
+            info["log"]["Selector/dwell_fraction"] = (self.low_step_count < self.dwell_until).float().mean()
         if stand is not None:
             info["log"]["Selector/gait_stand"] = (stand.weight >= 1.).float().mean()
             info["log"]["Selector/stand_requested"] = stand.requested.float().mean()
@@ -856,7 +1184,9 @@ class GaitSelectorEnv(RslRlVecEnvWrapper):
                 info["log"][f"Recovery/{name}_requests"] = (policy_request == index).float().mean()
                 info["log"][f"Recovery/{name}_entries"] = (changed & (requested == index)).float().mean()
                 info["log"][f"Recovery/{name}_active"] = (active == index).float().mean()
-        if not env.uses_paper_reward:
+        if env.v8_reward_settings is not None:
+            cumulative -= env.v8_reward_settings["accepted_switch_cost"] * changed.float()
+        elif not env.uses_paper_reward:
             switch_cost = env.fixed_power_settings["switch_cost"] if env.fixed_power_settings is not None else .01
             cumulative -= switch_cost * (changed | stand_changed).float()
         return self.get_observations(), cumulative, done.long(), info
@@ -872,7 +1202,7 @@ def play_selector(env, policy, steps, output, video_dir=None, vx_schedule=None, 
 
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    names = env.action_names
+    names = (*env.action_names, "stand", "stand_transition") if env.rule_pd_stand else env.action_names
     counts = [0] * len(names)
     active_counts = [0] * len(names)
     falls = 0
@@ -949,7 +1279,7 @@ def play_selector(env, policy, steps, output, video_dir=None, vx_schedule=None, 
                 if not torch.isfinite(action).all():
                     raise RuntimeError("Non-finite gait selector output")
                 previous = env.target_gait().clone()
-                obs, reward, done, _ = env.step(action)
+                obs, reward, done, info = env.step(action)
                 if not (obs["policy"].isfinite().all() and reward.isfinite().all()):
                     raise RuntimeError("Non-finite gait selector observation or reward")
                 state = env.last_state
@@ -964,9 +1294,17 @@ def play_selector(env, policy, steps, output, video_dir=None, vx_schedule=None, 
                 samples.extend(errors[valid].cpu().tolist())
                 upright.extend(env.last_upright.cpu().tolist())
                 heading_errors.extend(env.last_heading_error.cpu().tolist())
-                switches += int(((env.target_gait() != previous) & ~done.bool()).sum())
-                active = env.active_gait().tolist()
-                for index, gait in enumerate(action.flatten().long().tolist()):
+                switched = (env.target_gait() != previous) & ~done.bool()
+                active = env.active_gait()
+                selected = action.flatten().long()
+                if env.rule_pd_stand:
+                    rule_stand = info["rule_stand"]
+                    switched = switched & ~rule_stand
+                    selected = torch.where(rule_stand, base.stand_index, selected)
+                    active = torch.where(rule_stand & (active != base.stand_index), base.stand_index + 1, active)
+                switches += int(switched.sum())
+                active = active.tolist()
+                for index, gait in enumerate(selected.tolist()):
                     counts[gait] += 1
                     active_counts[active[index]] += 1
                     writer.writerow((step+1, index, names[gait], float(cmd[index,0]), float(state[index,0]),

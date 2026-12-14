@@ -13,8 +13,8 @@ def curriculum_rough(difficulty, cfg):
 PAPER_TERRAIN_HEIGHTS = (0., .06, .13, .20)
 
 
-def paper_fractal_terrain(difficulty, cfg):
-    """Generate a four-octave height field for a paper terrain level."""
+def _fractal_terrain(difficulty, cfg, amplitude):
+    """Generate a four-octave height field at the requested amplitude."""
     import numpy as np
     from isaaclab.terrains.height_field.utils import height_field_to_mesh
     from scipy.ndimage import map_coordinates
@@ -22,8 +22,6 @@ def paper_fractal_terrain(difficulty, cfg):
     @height_field_to_mesh
     def height_field(_, field_cfg):
         shape = tuple(round(length / field_cfg.horizontal_scale) for length in field_cfg.size)
-        level = min(int(difficulty * len(PAPER_TERRAIN_HEIGHTS)), len(PAPER_TERRAIN_HEIGHTS) - 1)
-        amplitude = PAPER_TERRAIN_HEIGHTS[level]
         if amplitude == 0.:
             return np.zeros(shape, dtype=np.int16)
 
@@ -42,3 +40,15 @@ def paper_fractal_terrain(difficulty, cfg):
         return np.rint(height / field_cfg.vertical_scale).astype(np.int16)
 
     return height_field(difficulty, cfg)
+
+
+def paper_fractal_terrain(difficulty, cfg):
+    """Generate a four-octave height field for a paper terrain level."""
+    level = min(int(difficulty * len(PAPER_TERRAIN_HEIGHTS)), len(PAPER_TERRAIN_HEIGHTS) - 1)
+    return _fractal_terrain(difficulty, cfg, PAPER_TERRAIN_HEIGHTS[level])
+
+
+def mixed_fractal_terrain(difficulty, cfg):
+    """Generate fractal tiles from 6 cm to 20 cm, keeping the flat share separate."""
+    amplitude = .06 + min(max(difficulty, 0.), 1.) * (.20 - .06)
+    return _fractal_terrain(difficulty, cfg, amplitude)

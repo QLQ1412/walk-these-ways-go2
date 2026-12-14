@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from gait_profiles import ADAPT_GAITS, PAPER_FREQUENCY_GAITS, TROT_RUN_THRESHOLD, WTW_SEVEN_GAITS
+from gait_profiles import ADAPT_GAITS, PAPER_FREQUENCY_GAITS, TROT_RUN_THRESHOLD, WTW_FOUR_GAITS, WTW_SEVEN_GAITS
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,8 +19,8 @@ def parse_args():
     parser.add_argument("--selector-checkpoint", type=Path, help="Resume or replay a gait selector.")
     parser.add_argument("--selector-init", choices=("random", "learning-to-adapt"), default="random",
                         help="Initialize from the released gait selector on the configured Go2 actions.")
-    parser.add_argument("--selector-gaits", choices=("full", "trot-run"), default="full",
-                        help="trot-run trains a two-action selector with scheduler-aware sampling.")
+    parser.add_argument("--selector-gaits", choices=("full", "trot-run", "wtw-seven", "wtw-four"), default="full",
+                        help="wtw-four selects Trot, Run, Pronk and Limp.")
     parser.add_argument("--selector-profile", choices=("legacy", "paper66"), default="legacy",
                         help="Use the paper's 66 observations and the Go2 paper-frequency gait commands.")
     parser.add_argument("--selector-save-interval", type=int,
@@ -50,8 +50,10 @@ def parse_args():
                         help="Sample the released categorical policy or pick its largest logit.")
     parser.add_argument("--gait-hold-steps", type=int,
                         help="Number of simulation control steps per selector decision.")
-    parser.add_argument("--selector-hz", type=int, choices=(5, 50, 100),
+    parser.add_argument("--selector-hz", type=int, choices=(5, 10, 50, 100),
                         help="Selector decision rate, independent of --lowlevel-hz.")
+    parser.add_argument("--selector-cooldown-seconds", type=float, default=0.,
+                        help="Minimum delay after an accepted gait change before another gait can be selected.")
     parser.add_argument("--adapt-terrain", "--terrain", dest="adapt_terrain", choices=("flat", "rough"), default="flat",
                         help="Terrain for low-level and selector training/playback.")
     parser.add_argument("--terrain-column", type=int, choices=range(6), help="Fixed mixed-terrain column for single-robot playback.")
@@ -75,7 +77,9 @@ def parse_args():
     parser.add_argument("--startup-mode", choices=("legacy", "blend", "history"), default=None)
     parser.add_argument("--transition-seconds", type=float, default=.1)
     parser.add_argument("--transition-method", choices=("fixed", "bgs", "tfgait"), default="fixed")
-    parser.add_argument("--enable-stand", action="store_true", help="Add Stand as the seventh selector action.")
+    parser.add_argument("--enable-stand", action="store_true", help="Add Stand as a selectable action using the standing controller.")
+    parser.add_argument("--selector-rule-pd-stand", action="store_true",
+                        help="Use rule-based PD at zero command outside the four-gait policy.")
     parser.add_argument("--start-standing", action="store_true", help="Start zero-speed evaluation in Stand.")
     parser.add_argument("--lateral-impulse", type=float, nargs=2, metavar=("TIME_S", "DELTA_V_M_S"),
                         help="Add a one-time lateral base velocity in adapt-play, alternating direction by environment.")
@@ -83,16 +87,26 @@ def parse_args():
     parser.add_argument("--transition-max-speed", type=float, default=2.5)
     parser.add_argument("--transition-trace", action="store_true", help="Write per-step transition telemetry beside the replay CSV.")
     parser.add_argument("--transition-warmup-seconds", type=float, default=0., help="Use the fixed scheduler first for matched-state comparisons.")
+    parser.add_argument("--selector-gait-dwell-cycles", type=float, default=0.,
+                        help="Hold the new gait for this many cycles after TFGait finishes a switch.")
     parser.add_argument("--pair-dwell-times", type=float, nargs="+", default=[4.],
                         help="Per-group dwell times for pairs baseline; each group contains all 30 ordered pairs.")
     parser.add_argument("--pair-max-switches", type=int, default=0, help="Stop alternating after this many hot switches (0: unlimited).")
     parser.add_argument("--pair-source", choices=tuple(ADAPT_GAITS))
     parser.add_argument("--pair-target", choices=tuple(ADAPT_GAITS))
-    parser.add_argument("--terrain-profile", choices=("standard", "challenging", "paper-fractal"), default="standard")
-    parser.add_argument("--selector-reward", choices=("paper", "paper-v3", "paper-v4", "fixed-metrics", "fixed-power", "fixed-power-v8", "legacy", "balanced", "physical"),
+    parser.add_argument("--terrain-profile", choices=("standard", "challenging", "paper-fractal", "flat-fractal"), default="standard")
+    parser.add_argument("--selector-reward", choices=("paper", "paper-v3", "paper-v4", "fixed-metrics", "fixed-power", "fixed-power-v8", "legacy", "balanced", "physical", "v8", "v8-run", "v8-weighted", "v9-flat"),
                         help="Selector objective. fixed-power uses squared tracking error and mass-normalized power.")
+    parser.add_argument("--selector-paper-contact-weight", type=float, default=0.,
+                        help="Add a gait-independent low-speed contact error cost to the paper reward.")
+    parser.add_argument("--selector-paper-low-speed-tracking-weight", type=float, default=0.,
+                        help="Add a bounded low-speed forward tracking cost to the paper reward.")
+    parser.add_argument("--selector-pause-transition-reward", action="store_true",
+                        help="Pause continuous v8-run rewards during gait transitions. Keep switch and fall costs.")
     parser.add_argument("--selector-zero-to-two", action="store_true",
                         help="Use the 0–2 m/s selector curriculum and allow positive replay commands below .5 m/s.")
+    parser.add_argument("--selector-v8-curriculum", action="store_true",
+                        help="Use the v8 command sequences and transition-aware actor with the selected reward.")
     parser.add_argument("--selector-stand-mismatch-weight", type=float, default=0.,
                         help="Per-second fixed-power penalty for Stand requests that disagree with exact zero commands.")
     parser.add_argument("--selector-forward-weight", type=float,
@@ -148,14 +162,15 @@ def parse_args():
         parser.error("Use --selector-profile paper66 to select paper-frequency gaits in adaptation modes.")
     released_selector = args.selector_baseline == "learning-to-adapt"
     lta_initialized = args.selector_init == "learning-to-adapt"
+    paper_four = args.selector_profile == "paper66" and args.selector_gaits == "wtw-four"
     if args.selector_gaits == "trot-run" and (not adaptive or args.enable_stand or released_selector
             or lta_initialized or args.selector_profile != "paper66" or args.transition_method == "fixed"
             or args.gait not in ("trotting", "running")
             or args.selector_baseline not in ("trained", "trot", "run", "trotting", "running", "random")):
         parser.error("The trot-run selector requires paper66, a smooth scheduler, and Trot/Run gait profiles only.")
     if lta_initialized and (not adaptive or args.selector_baseline != "trained"
-                            or args.selector_profile != "paper66" or not args.enable_stand):
-        parser.error("--selector-init learning-to-adapt requires a trained-selector mode with paper66 and Stand.")
+                            or args.selector_profile != "paper66" or (not args.enable_stand and not paper_four)):
+        parser.error("--selector-init learning-to-adapt requires a trained selector with paper66 and either Stand or wtw-four.")
     if args.actuator is None:
         args.actuator = "pd" if args.lowlevel_hz == 500 and args.lowlevel_init == "random" else "network"
     if args.lag is None:
@@ -180,7 +195,44 @@ def parse_args():
     if args.gait_hold_steps < 1:
         parser.error("--gait-hold-steps must be positive.")
     if args.selector_reward is None:
-        args.selector_reward = "paper" if args.enable_stand else "legacy"
+        args.selector_reward = "paper" if args.enable_stand or args.selector_rule_pd_stand else "legacy"
+    low_speed_weights = (args.selector_paper_contact_weight, args.selector_paper_low_speed_tracking_weight)
+    if (any(not math.isfinite(weight) or weight < 0. for weight in low_speed_weights)
+            or (any(low_speed_weights) and (not adaptive or args.selector_reward != "paper"))):
+        parser.error("Low-speed contact and tracking weights must be nonnegative and require the paper selector reward.")
+    if args.selector_gaits in ("wtw-seven", "wtw-four") and (
+            not adaptive or released_selector or (args.selector_profile != "legacy" and not paper_four)
+            or (args.enable_stand and not paper_four)):
+        parser.error("WTW gait sets use native observations or the four-gait paper66 warm start.")
+    if args.selector_gaits == "wtw-four":
+        requested = (args.gait, args.pair_source, args.pair_target)
+        if any(name and name not in WTW_FOUR_GAITS for name in requested) or (
+                args.selector_baseline in ADAPT_GAITS and args.selector_baseline not in WTW_FOUR_GAITS):
+            parser.error("wtw-four supports Trot, Run, Pronk and Limp.")
+    args.selector_v8_curriculum |= args.selector_reward in ("v8", "v8-run", "v8-weighted", "v9-flat")
+    if not math.isfinite(args.selector_cooldown_seconds) or args.selector_cooldown_seconds < 0.:
+        parser.error("--selector-cooldown-seconds must be finite and nonnegative.")
+    if args.selector_cooldown_seconds and (
+            not adaptive or not args.selector_v8_curriculum or args.transition_method != "tfgait"):
+        parser.error("Selector cooldown requires an adaptive TFGait run with transition masking.")
+    if args.selector_reward == "v9-flat" and (
+            args.mode != "adapt-train" or args.adapt_terrain != "flat" or args.selector_profile != "paper66"
+            or args.selector_gaits != "wtw-four" or not args.enable_stand or not lta_initialized
+            or args.selector_hz != 10 or abs(args.selector_cooldown_seconds - .5) > 1e-6):
+        parser.error("v9-flat requires adapt-train, flat terrain, paper66 wtw-four plus Stand, Learning-to-Adapt initialization, 10 Hz decisions, and a 0.5 s cooldown.")
+    if args.selector_pause_transition_reward and args.selector_reward != "v8-run":
+        parser.error("--selector-pause-transition-reward requires --selector-reward v8-run.")
+    if not math.isfinite(args.selector_gait_dwell_cycles) or args.selector_gait_dwell_cycles < 0:
+        parser.error("--selector-gait-dwell-cycles must be finite and nonnegative.")
+    if args.selector_gait_dwell_cycles and (
+            not args.selector_v8_curriculum or args.selector_gaits != "wtw-four" or args.transition_warmup_seconds):
+        parser.error("Gait dwell uses the four-gait v8 selector without transition warm-up.")
+    if paper_four and not args.selector_v8_curriculum:
+        parser.error("The four-gait paper66 selector uses the v8 curriculum.")
+    if args.selector_v8_curriculum and (
+            not adaptive or args.transition_method != "tfgait" or args.selector_gaits not in ("wtw-seven", "wtw-four")
+            or args.terrain_profile == "paper-fractal" or args.selector_zero_to_two):
+        parser.error("The v8 experiment uses TFGait, a WTW movement gait set, and its own speed curriculum.")
     if not math.isfinite(args.transition_seconds) or args.transition_seconds < .1:
         parser.error("--transition-seconds must be at least 0.1.")
     if any(not math.isfinite(v) or v <= 0 for v in (args.transition_leg_length, args.transition_max_speed)):
@@ -201,6 +253,10 @@ def parse_args():
     if args.enable_stand and (not args.mode.startswith("adapt-") or args.transition_method == "fixed"
                               or args.transition_warmup_seconds or args.gait != "trotting"):
         parser.error("Stand requires a selector mode with BGS/TFGait, Trot boot and no fixed warmup.")
+    if args.selector_rule_pd_stand and (not adaptive or not paper_four or args.enable_stand or args.selector_reward != "paper"
+                                       or args.transition_warmup_seconds or args.gait != "trotting"):
+        parser.error("Rule PD Stand requires the four-gait paper66 selector with paper reward and Trot boot.")
+    has_stand = args.enable_stand or args.selector_rule_pd_stand
     if args.selector_baseline == "stop-start" and (not args.enable_stand or args.mode != "adapt-play"):
         parser.error("stop-start requires adapt-play with --enable-stand.")
     if not math.isfinite(args.selector_entropy_coef) or args.selector_entropy_coef < 0:
@@ -226,10 +282,13 @@ def parse_args():
         parser.error("Trot/Run speed bands require flat-transition training, a Trot/Run initial profile, "
                      "bounds spanning 1.5 m/s and no additional focused curriculum.")
     if args.training_stage == "wtw-fixed" or args.train_gaits == "wtw-seven":
+        valid_wtw_terrain = args.adapt_terrain == "flat" or (
+            args.adapt_terrain == "rough" and args.terrain_profile == "flat-fractal"
+        )
         if (args.training_stage != "wtw-fixed" or args.train_gaits != "wtw-seven" or args.mode != "train"
                 or args.train_switches or args.lowlevel_hz != 50 or args.domain_randomization != "train"
-                or args.adapt_terrain != "flat" or args.lowlevel_observation not in (None, "wtw")):
-            parser.error("The seven-gait WTW curriculum requires flat 50 Hz training with domain randomization and fixed gaits.")
+                or not valid_wtw_terrain or args.lowlevel_observation not in (None, "wtw")):
+            parser.error("The seven-gait WTW curriculum requires 50 Hz training with domain randomization and fixed gaits; use flat or the flat-fractal mix terrain.")
     if args.wtw_paper_config:
         if args.training_stage != "wtw-fixed" or args.lowlevel_rollout_steps not in (None, 21):
             parser.error("The WTW paper configuration requires wtw-fixed training and 21 rollout steps.")
@@ -249,17 +308,17 @@ def parse_args():
     if args.vx_schedule is not None:
         if args.mode != "adapt-play":
             parser.error("--vx-schedule requires adapt-play.")
-        minimum = 0. if args.selector_zero_to_two else .5
+        minimum = 0. if args.selector_zero_to_two or args.selector_v8_curriculum else .5
         if any(not math.isfinite(v) or not (
-            args.enable_stand if v == 0. else minimum <= v <= args.eval_vx_ceiling
+            has_stand if v == 0. else minimum <= v <= args.eval_vx_ceiling
         ) for v in args.vx_schedule):
-            parser.error(f"Use scheduled moving speeds within {minimum}–{args.eval_vx_ceiling} m/s, or zero with --enable-stand.")
+            parser.error(f"Use scheduled moving speeds within {minimum}–{args.eval_vx_ceiling} m/s, or enable Stand for zero.")
         if not math.isfinite(args.speed_segment_seconds) or args.speed_segment_seconds < decision_dt:
             parser.error("Speed segments must last at least one selector decision.")
         args.vx = args.vx_schedule[0]
-    if args.start_standing and (args.mode != "adapt-play" or not args.enable_stand or
+    if args.start_standing and (args.mode != "adapt-play" or not has_stand or
                                 any((args.vx, args.vy, args.yaw_rate)) or not args.lowlevel_checkpoint):
-        parser.error("--start-standing requires adapt-play, --enable-stand, a checkpoint and a zero initial command.")
+        parser.error("--start-standing requires adapt-play, Stand, a checkpoint and a zero initial command.")
     if args.lateral_impulse:
         time_s, delta_v = args.lateral_impulse
         if (args.mode != "adapt-play" or not all(map(math.isfinite, (time_s, delta_v)))
@@ -282,11 +341,14 @@ def parse_args():
         not adaptive or (args.mode == "adapt-train" and args.adapt_terrain != "rough")
     ):
         parser.error("The paper-fractal profile is for adaptation, using --terrain rough in training.")
+    if args.terrain_profile == "flat-fractal" and (args.mode != "train" or args.adapt_terrain != "rough"):
+        parser.error("The flat-fractal terrain profile requires low-level --mode train with --terrain rough.")
     if ((args.domain_randomization == "train" and args.mode != "train") or
             (args.domain_randomization == "stress" and args.mode.endswith("train"))):
         parser.error("Use train domain randomization for low-level training or stress for replay.")
-    if args.selector_profile == "paper66" and (not adaptive or (not args.enable_stand and args.selector_gaits != "trot-run")):
-        parser.error("The paper66 selector profile requires an adaptation mode with --enable-stand.")
+    if args.selector_profile == "paper66" and (
+            not adaptive or (not args.enable_stand and args.selector_gaits != "trot-run" and not paper_four)):
+        parser.error("paper66 requires Stand or a supported movement-only selector.")
     if args.selector_forward_weight is not None and (
         not adaptive or args.selector_reward != "paper-v3" or
         not math.isfinite(args.selector_forward_weight) or args.selector_forward_weight <= 0.
@@ -383,6 +445,7 @@ def runner_for(env, args, log_dir=None, selector=False):
 
     interval = args.selector_save_interval if selector else args.lowlevel_save_interval
     lta_initialized = selector and args.selector_init == "learning-to-adapt"
+    paper_four = selector and args.selector_profile == "paper66" and args.selector_gaits == "wtw-four"
     paper_scenario = selector and args.terrain_profile == "paper-fractal"
     rollout_steps = 400 if paper_scenario else (240 if not selector and args.lowlevel_hz == 500 else 24)
     if selector and args.selector_rollout_steps is not None:
@@ -390,6 +453,10 @@ def runner_for(env, args, log_dir=None, selector=False):
     if not selector and args.lowlevel_rollout_steps is not None:
         rollout_steps = args.lowlevel_rollout_steps
     time_scale = 50 / args.lowlevel_hz if not selector else 1.
+    v8 = selector and args.selector_v8_curriculum
+    if v8:
+        time_scale = env.hold_steps * env.unwrapped.step_dt / .2
+    selector_mini_batches = 32 if paper_four and env.num_envs >= 2048 else 16
 
     class PeriodicCheckpointRunner(OnPolicyRunner):
         checkpoint_infos = None
@@ -418,7 +485,8 @@ def runner_for(env, args, log_dir=None, selector=False):
         critic=RslRlMLPModelCfg(hidden_dims=[256, 128], activation="elu", obs_normalization=False),
         algorithm=RslRlPpoAlgorithmCfg(
             value_loss_coef=1., use_clipped_value_loss=True, clip_param=.2, entropy_coef=.01, num_learning_epochs=4,
-            num_mini_batches=4, learning_rate=5e-4 if paper_scenario else 3e-4, schedule="fixed",
+            num_mini_batches=selector_mini_batches if v8 and time_scale < 1. else 4,
+            learning_rate=5e-4 if paper_scenario else 3e-4, schedule="fixed",
             gamma=.99**time_scale, lam=.95**time_scale,
             desired_kl=.01, max_grad_norm=1.,
         ),
@@ -432,13 +500,25 @@ def runner_for(env, args, log_dir=None, selector=False):
         settings_dict["algorithm"]["entropy_coef"] = args.selector_entropy_coef
         head = "StandGaitCategorical" if args.enable_stand else "GaitCategorical"
         settings_dict["actor"]["distribution_cfg"] = {"class_name": f"gait_adaptation:{head}"}
+        if not args.enable_stand:
+            settings_dict["actor"]["distribution_cfg"]["gait_count"] = len(env.action_names)
         settings_dict["actor"]["obs_normalization"] = True
         settings_dict["critic"]["obs_normalization"] = True
         if lta_initialized:
             settings_dict["actor"].update(activation="tanh", obs_normalization=False)
+        if v8:
+            settings_dict["actor"]["class_name"] = "gait_adaptation:TransitionMaskedGaitActor"
         if args.selector_gaits == "trot-run":
             settings_dict["actor"].update(class_name="gait_adaptation:TransitionMaskedGaitActor",
                 distribution_cfg={"class_name": "gait_adaptation:GaitCategorical", "gait_count": 2})
+        if paper_four:
+            from learning_to_adapt_selector import ACTION_NAMES
+
+            settings_dict["actor"].update(class_name="gait_adaptation:ReleasedTransitionMaskedGaitActor",
+                activation="tanh",
+                action_names=list(env.action_names),
+                distribution_cfg={"class_name": "gait_adaptation:GaitCategorical", "gait_count": len(ACTION_NAMES)})
+            settings_dict["critic"].update(hidden_dims=[512, 256, 128], activation="tanh")
     warmstart = args.lowlevel_init == "pretrained" and not selector
     if args.checkpoint and not selector:
         state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
@@ -847,12 +927,16 @@ def run(args, directory):
     released_selector = args.selector_baseline == "learning-to-adapt"
     paper_observation = released_selector or args.selector_profile == "paper66"
     gait_profiles = PAPER_FREQUENCY_GAITS if args.selector_profile == "paper66" else cfg.training_gait_profiles
-    if released_selector:
+    if released_selector or (args.selector_gaits == "wtw-four" and args.selector_profile == "paper66"):
         from learning_to_adapt_selector import GAIT_PROFILES, LearningToAdaptSelector
 
         gait_profiles = GAIT_PROFILES
     if args.selector_gaits == "trot-run":
         gait_profiles = {name: gait_profiles[name] for name in ("trotting", "running")}
+    elif args.selector_gaits == "wtw-seven":
+        gait_profiles = WTW_SEVEN_GAITS
+    elif args.selector_gaits == "wtw-four":
+        gait_profiles = {name: gait_profiles[name] for name in WTW_FOUR_GAITS}
     use_profiles = (adaptive or args.gait not in GAITS or cfg.training_gait_profiles == WTW_SEVEN_GAITS
                     or (cfg.training and args.train_gaits != "original")
                     or ((args.lowlevel_hz == 500 or args.lowlevel_paper_gaits) and args.gait in gait_profiles))
@@ -873,7 +957,11 @@ def run(args, directory):
                             forward_tracking_weight=args.selector_forward_weight,
                             high_speed_curriculum=args.selector_high_speed_curriculum,
                             zero_to_two=args.selector_zero_to_two,
-                            stand_mismatch_weight=args.selector_stand_mismatch_weight)
+                            stand_mismatch_weight=args.selector_stand_mismatch_weight,
+                            v8_curriculum=args.selector_v8_curriculum,
+                            pause_transition_reward=args.selector_pause_transition_reward,
+                            paper_contact_weight=args.selector_paper_contact_weight,
+                            paper_low_speed_tracking_weight=args.selector_paper_low_speed_tracking_weight)
     else:
         env = Go2Env(cfg, commands, motor, render_mode="rgb_array" if args.video_dir else None)
     try:
@@ -892,7 +980,10 @@ def run(args, directory):
             from gait_adaptation import GaitSelectorEnv, play_selector
             selector = GaitSelectorEnv(env, frozen_wtw(args), tuple(gait_profiles).index(args.gait),
                                        args.gait_hold_steps, paper_observation=paper_observation,
-                                       mask_transitions=args.selector_gaits == "trot-run")
+                                       mask_transitions=args.selector_gaits == "trot-run" or env.v8_curriculum,
+                                       dwell_cycles=args.selector_gait_dwell_cycles,
+                                       rule_pd_stand=args.selector_rule_pd_stand,
+                                       cooldown_seconds=args.selector_cooldown_seconds)
             decision_hz = 1. / (env.step_dt * selector.hold_steps)
             locomotion_hz = 1. / (env.step_dt * cfg.locomotion_stride)
             print(f"CONTROL_CLOCK selector_hz={decision_hz:g} locomotion_hz={locomotion_hz:g} "
@@ -905,6 +996,8 @@ def run(args, directory):
                 runner = runner_for(selector, args, output, selector=True)
                 runner.save(str(output / "initial.pt"))
                 import json
+                import v8_selector
+                from gait_adaptation import V9_COMMAND_SAMPLING, V9_FLAT_REWARD
                 (output / "training_config.json").write_text(json.dumps({
                     **{key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
                     "effective_yaw_feedback_gain": cfg.yaw_feedback_gain,
@@ -916,14 +1009,34 @@ def run(args, directory):
                     "selector_obs_dim": selector.get_observations()["policy"].shape[-1],
                     "selector_action_order": selector.action_names,
                     "effective_selector_hz": decision_hz,
+                    "effective_selector_cooldown_s": args.selector_cooldown_seconds,
+                    "effective_selector_cooldown_control_steps": selector.cooldown_steps,
                     "effective_locomotion_hz": locomotion_hz,
                     "rollout_steps": runner.cfg["num_steps_per_env"],
+                    "rollout_seconds": runner.cfg["num_steps_per_env"] / decision_hz,
+                    "ppo_gamma": runner.cfg["algorithm"]["gamma"],
+                    "ppo_lam": runner.cfg["algorithm"]["lam"],
+                    "ppo_num_mini_batches": runner.cfg["algorithm"]["num_mini_batches"],
                     "ppo_learning_rate": 5e-4 if args.terrain_profile == "paper-fractal" else 3e-4,
                     **({"ppo_actor_learning_rate": 3e-5} if args.selector_init == "learning-to-adapt" else {}),
                     "effective_gait_profiles": gait_profiles,
                     **({"forward_command_bins_m_s": env.vx_bins.tolist()} if env.vx_bins is not None else {}),
                     **({cfg.selector_reward.replace("-", "_"): env.paper_reward_settings} if env.uses_axis_tracking else {}),
                     **({"fixed_power": env.fixed_power_settings} if env.fixed_power_settings is not None else {}),
+                    **({"v9_flat_reward": V9_FLAT_REWARD} if args.selector_reward == "v9-flat" else {}),
+                    **({"v9_command_sampling": V9_COMMAND_SAMPLING} if args.selector_reward == "v9-flat" else {}),
+                    **({"v8_reward": env.v8_reward_settings} if env.v8_reward_settings is not None else {}),
+                    **({"paper_low_speed_window_m_s": v8_selector.PAPER_CONTACT_SPEED_WINDOW_M_S}
+                       if env.paper_contact_weight or env.paper_low_speed_tracking_weight else {}),
+                    **({"paper_low_speed_forward_error_scale_m_s": v8_selector.PAPER_LOW_SPEED_FORWARD_ERROR_SCALE_M_S}
+                       if env.paper_low_speed_tracking_weight else {}),
+                    **({"v8_curriculum": v8_selector.CURRICULUM,
+                        "paper_reward_step_scale": env.step_dt if env.uses_paper_reward else None}
+                       if env.v8_curriculum and args.selector_reward != "v9-flat" else {}),
+                    **({"paper_reward_step_scale": env.step_dt} if env.v8_curriculum
+                       and args.selector_reward == "v9-flat" else {}),
+                    **({"v8_stand_low_target_stop_probability": v8_selector.STAND_LOW_TARGET_STOP_PROBABILITY}
+                       if env.v8_curriculum and cfg.enable_stand else {}),
                     **({"scene_command_sampling": {"vx_m_s": env.vx_bins.tolist()
                         if env.vx_bins is not None else [0., 1.5], "vy_m_s": 0.,
                         "yaw_rate_rad_s": [-1., 1.], "ramp_s": [0., .5], "hold_s": 4.,
@@ -946,20 +1059,25 @@ def run(args, directory):
                         stopped = (env.commands[:, :2].norm(dim=-1) < .05) & (env.commands[:, 2].abs() < .08)
                         return (stopped.long() * selector.action_names.index("stand"))[:, None]
                 elif args.selector_baseline in ADAPT_GAITS:
-                    index = tuple(ADAPT_GAITS).index(args.selector_baseline)
+                    index = selector.action_names.index(args.selector_baseline)
                     policy = lambda obs: torch.full((env.num_envs, 1), index, device=args.device)
                 elif args.selector_baseline == "cycle":
+                    cycle_count = len(WTW_FOUR_GAITS if args.selector_gaits == "wtw-four" else ADAPT_GAITS)
                     policy = lambda obs: torch.full((env.num_envs, 1),
-                        (selector.low_step_count // 100) % len(ADAPT_GAITS), device=args.device)
+                        (selector.low_step_count // 100) % cycle_count, device=args.device)
                 elif args.selector_baseline == "pairs":
                     indices = torch.arange(env.num_envs, device=args.device)
-                    sources = (indices // 5) % len(ADAPT_GAITS)
-                    targets = indices % 5
+                    pair_gaits = tuple(WTW_FOUR_GAITS if args.selector_gaits == "wtw-four" else ADAPT_GAITS)
+                    alternatives = len(pair_gaits) - 1
+                    sources = (indices // alternatives) % len(pair_gaits)
+                    targets = indices % alternatives
                     targets = targets + (targets >= sources).long()
                     if args.pair_source:
-                        sources.fill_(tuple(ADAPT_GAITS).index(args.pair_source))
-                        targets.fill_(tuple(ADAPT_GAITS).index(args.pair_target))
-                    dwell = env.commands.new_tensor(args.pair_dwell_times)[(indices // 30) % len(args.pair_dwell_times)]
+                        sources.fill_(pair_gaits.index(args.pair_source))
+                        targets.fill_(pair_gaits.index(args.pair_target))
+                    pairs_per_group = len(pair_gaits) * alternatives
+                    dwell = env.commands.new_tensor(args.pair_dwell_times)[
+                        (indices // pairs_per_group) % len(args.pair_dwell_times)]
                     dwell_steps = (dwell/env.step_dt).round().long()
                     def pair_index():
                         index = selector.low_step_count // dwell_steps

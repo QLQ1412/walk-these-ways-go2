@@ -19,3 +19,4 @@ PAPER_FREQUENCY_GAITS = {
 }
 
 WTW_SEVEN_GAITS = {**ADAPT_GAITS, "pacing": (3.0, 0., 0., .5, .5)}
+WTW_FOUR_GAITS = {name: WTW_SEVEN_GAITS[name] for name in ("trotting", "running", "pronking", "limping")}
